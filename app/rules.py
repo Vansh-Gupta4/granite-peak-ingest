@@ -54,7 +54,14 @@ def parse_ts(value):
     try:
         ts = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
     except ValueError:
-        return None
+        for fmt in ("%m/%d/%Y %H:%M:%S", "%m/%d/%Y %H:%M", "%m/%d/%Y"):
+            try:
+                ts = datetime.strptime(value.strip(), fmt)
+                break
+            except ValueError:
+                pass
+        else:
+            return None
     return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
 
 
@@ -89,7 +96,7 @@ def clean_member(row):
     if not (isinstance(first, str) and first.strip() and isinstance(last, str) and last.strip()):
         raise Reject("missing_name")
     by = row.get("birth_year")
-    if isinstance(by, bool) or not isinstance(by, (int, str)) or not str(by).strip().isdigit():
+    if isinstance(by, bool) or not isinstance(by, (int, str)) or not str(by).strip().isdecimal():
         raise Reject("bad_birth_year")
     by = int(str(by).strip())
     if not 1900 <= by <= config.MEASURE_YEAR:
@@ -113,7 +120,7 @@ def clean_member(row):
         "open_gaps": sorted({g.strip().upper() for g in gaps if isinstance(g, str) and g.strip()}),
         "last_contact_at": parse_ts(row.get("last_contact_at")),
         "last_contact_outcome": row.get("last_contact_outcome") or None,
-        "phone_ok": prefs.get("phone", True) is True,  # "false", "N", 0 or null never mean consent
+        "phone_ok": prefs.get("phone") is True,  # missing, "false", "N", 0 or null never mean consent
         "dnc": dnc, "consent_unknown": consent_unknown, "deceased_date": deceased,
     }
     rec["match_key"] = match_key(rec)
@@ -184,5 +191,5 @@ def score(open_gaps, risk_level):
 def cm_key(name):
     """'Engström K.', ' engstrom k. ' and 'ENGSTRÖM  K.' are the same care manager."""
     text = unicodedata.normalize("NFKD", name or "")
-    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    text = "".join(ch for ch in text if not "\u0300" <= ch <= "\u036f")  # Latin accents only
     return " ".join(text.casefold().split())

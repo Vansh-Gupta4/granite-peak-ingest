@@ -5,10 +5,12 @@ and serves member lookup, search and a **prioritised call list per care manager*
 
 - **Live:** https://granite-peak-ingest.onrender.com (opens the interactive API docs at `/docs`)
 - **Health:** `/healthz` (process up) · `/readyz` (database reachable) · **Admin view:** `/admin` · **Metrics:** `/metrics`
-- The demo tenant name and key are in the submission, never in this repo.
+- The demo tenant is `granite-peak`; its key is in the submission, never in this repo.
 - Free hosting: the first request after about 15 idle minutes can take up to a minute while the service wakes.
 
 ## Try it in five minutes
+
+Run from a folder that has the vendor files in `data/` (they are not in this repo).
 
 ```bash
 BASE=https://granite-peak-ingest.onrender.com
@@ -19,7 +21,7 @@ H="Authorization: Bearer $TOKEN"
 curl -s $BASE/v1/status -H "$H"                      # raw vs golden counts (115 -> 112), merges, rejects, runs
 curl -s -X POST $BASE/v1/members/lookup -H "$H" -H 'Content-Type: application/json' -d '{"id":"<an opted-out member_id>"}'
 #   -> "do_not_contact": true, "callable": false
-curl -s "$BASE/v1/call-list?care_manager=<their care manager>&as_of=2026-12-15" -H "$H"   # they are not on it
+curl -s -G $BASE/v1/call-list --data-urlencode "care_manager=<their care manager>" -d as_of=2026-12-15 -H "$H"   # not on it
 curl -s -X POST $BASE/v1/ingest/members -H "$H" -H 'Content-Type: application/json' --data @data/members_page_1.json
 #   replay -> inserted 0, updated 0, unchanged 50; /v1/status counts unchanged
 ```
@@ -57,7 +59,8 @@ run, and it meets Nadia's session-timeout rule. In production this would be the 
 **Ingest, per page, in one transaction:**
 1. Lock the tenant (`pg_advisory_xact_lock`), store the raw page by body hash (replay detection; kept 90 days), open an `ingest_runs` row.
 2. Validate each row. Bad rows go to `rejects` with a reason code (dead-letter, kept once per distinct row).
-   A rejected row with a readable member ID still applies an explicit opt-out or death date (fail closed).
+   A rejected row with a readable member ID still applies an explicit opt-out or death date (fail closed), kept in columns
+   so it outlives the 90-day payload expiry.
 3. Normalise: nickname-aware first name, accent-free surname, phone to 10 digits (`+1` and any punctuation), ISO or US dates, sorted gaps.
 4. Upsert by `(tenant, source, member_id)`. The **event time is the page's `snapshot_date`**; a version replaces the stored one
    only if it is newer (then later `last_contact_at`, then higher content hash, so equal-time conflicts settle the same way in any order).
@@ -109,9 +112,10 @@ In the data (all files profiled before building):
 - **Informational claim codes** (FLU, A1C-LAB) → stored, close nothing. A lab without its result does not prove glycemic control.
 - **No outcome endpoint at the vendor** (per `metadata.json`) → outcomes are stored here.
 
-In this service (found by an adversarial review before submitting; each fixed with a regression test):
-phone consent failing open on values like `"false"`, a rejected row's opt-out ignored for a member not seen before,
-one bad field type failing a whole page, the retention purge not scoped to the tenant, raw request paths in logs,
+In this service (found by two adversarial review rounds before submitting; each fixed with a regression test):
+phone consent failing open on values like `"false"` or a missing key, a rejected row's opt-out lost for a new member or
+overridden by a second bad row, one bad field type, NUL byte or odd digit failing a whole page, US-format contact times
+read as "never contacted", the retention purge not scoped to the tenant, raw request paths in logs, no request size cap,
 and an admin credential a browser could reuse to mint API sessions.
 
 ## What I cut (and the next step for each)
@@ -124,10 +128,11 @@ and an admin credential a browser could reuse to mint API sessions.
 
 ## Tests
 
-21 tests in `tests/test_service.py`, against real Postgres (also in CI, `.github/workflows/ci.yml`), on a synthetic fixture:
+24 tests in `tests/test_service.py`, against real Postgres (also in CI, `.github/workflows/ci.yml`), on a synthetic fixture:
 replay changes nothing (counts, rejects, golden table) · reverse page and row order give the same golden table · concurrent
 replays are safe · older snapshots never overwrite newer · opt-out and death win at equal time in any order · rejected rows still
-opt members out · bad field types are quarantined · phone consent fails closed · nickname and `+1` phone merge, weaker matches go to
+opt members out, in any order · bad types, NUL bytes and odd digits are quarantined · phone consent fails closed ·
+US-format contact times still suppress · retention stays inside the tenant · oversized bodies refused · nickname and `+1` phone merge, weaker matches go to
 review · a changed identity is flagged for review · call-list exclusions, ranking and accent-free care manager names · claims close gaps
 only after the snapshot, orphans apply later · tenant isolation on every endpoint · session expiry and forged tokens · no PHI in logs,
 errors or 422s · failed ingests visible · health, admin, metrics.
@@ -138,9 +143,11 @@ errors or 422s · failed ingests visible · health, admin, metrics.
 docker run -d -p 5432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17
 pip install -r requirements-dev.txt
 TEST_DATABASE_URL=postgresql://postgres@localhost:5432/postgres pytest -q
-export DATABASE_URL=postgresql://postgres@localhost:5432/postgres APP_SECRET=$(openssl rand -hex 32) TENANT_KEYS=demo:$(openssl rand -hex 12)
+KEY=$(openssl rand -hex 12); echo "$KEY"
+export DATABASE_URL=postgresql://postgres@localhost:5432/postgres APP_SECRET=$(openssl rand -hex 32) TENANT_KEYS=demo:$KEY
 uvicorn app.api:app --port 8000
-TENANT=demo TENANT_KEY=<that key> python scripts/load.py http://localhost:8000 data/members_page_*.json data/recent_claims.json
+# in a second terminal, with the vendor files copied into data/:
+TENANT=demo TENANT_KEY=<the key printed above> python scripts/load.py http://localhost:8000 data/members_page_*.json data/recent_claims.json
 ```
 
 The vendor files are not committed (`data/` is git-ignored). Code: `app/rules.py` (pure rules), `app/ingest.py`
@@ -151,15 +158,15 @@ The vendor files are not committed (`data/` is git-ignored). Code: `app/rules.py
 Today the API ingests each page in one transaction under a per-tenant lock. At 5M records per tenant and about 120 feeds, I would split it in three:
 
 1. **Thin ingest API:** validates the envelope, stores the raw page (object storage, with a row in `raw_pages`) and enqueues its ID.
-2. **Queue and workers:** SQS or Kafka, partitioned by tenant. Workers run today's per-page transaction unchanged. One writer per tenant keeps merges deterministic, and tenants run in parallel.
+2. **Queue and workers:** SQS or Kafka, partitioned by tenant. Workers run today's per-page transaction. One writer per tenant keeps merges deterministic; tenants run in parallel.
 3. **Read API on replicas:** lookups and call lists are indexed reads. The 08:30 call lists can also be precomputed into a table.
 
 **Backpressure.** When a tenant's queue depth or oldest message age passes a limit, the ingest API returns 429 with `Retry-After`. The loader already honours it. Pulls from Veridian go through a token bucket to stay under its 5 requests per second.
 
 **Resumable backfill.** A `backfill_jobs` row (tenant, source, next page, status) holds a cursor. Each page commits atomically, and the cursor advances in the same transaction, so a crash resumes at the next page. Replaying a page is harmless because ingest is idempotent. Recomputes touch only the clusters a page changed, so a backfill never rescans the tenant. For a first full load I would `COPY` source rows in bulk and rebuild golden records in one set-based pass per tenant.
 
-**What Postgres gives up.** Write throughput is bounded by one primary, so the largest tenants would need partitioning (by tenant, then by golden ID) or sharded Postgres (Citus). Matching is exact-key; fuzzy or probabilistic matching needs a search index or a matching service. Cross-tenant analytics belong in a warehouse fed by change data capture. In return we get transactions, unique keys and advisory locks, which are what make replays and concurrent pages safe.
+**What Postgres gives up.** Write throughput is bounded by one primary, so the largest tenants would need partitioning (by tenant, then by golden ID) or sharded Postgres (Citus). Matching is exact-key; fuzzy or probabilistic matching needs a search index or a matching service. Cross-tenant analytics belong in a warehouse fed by change data capture. In return we get transactions, unique keys and advisory locks, which make replays and concurrent pages safe.
 
 ## AI-usage note
 
-I used Claude (Claude Code, by Anthropic) as a pair programmer. Working from the kickoff answers, it profiled the five data files, drafted the design and wrote most of the code, tests, Dockerfile, Kubernetes manifest, CI and this README at my direction. I set the ground rules: fail closed on consent, merge by event time, least code that still scales. I also made the hosting, auth and storage calls and did the deploy steps that needed my accounts. Claude then ran three independent review agents that tried to break the service. They reproduced real bugs, such as phone consent failing open and one bad field failing a whole page, and each was fixed with a regression test. The headline numbers were checked by loading the real files twice and again on the deployed service: 115 rows became 112 golden records, claims closed 4 gaps, and replays changed nothing.
+I used Claude (Claude Code) as a pair programmer. Working from the kickoff answers, it profiled the five data files, drafted the design and wrote most of the code, tests, Dockerfile, Kubernetes manifest, CI and this README at my direction. I set the ground rules: fail closed on consent, merge by event time, least code that still scales. I also made the hosting, auth and storage calls and did the deploy steps that needed my accounts. Claude then ran three independent review agents that tried to break the service. They reproduced real bugs, such as phone consent failing open, each fixed with a regression test. The headline numbers were checked by loading the real files twice and again on the deployed service: 115 rows became 112 golden records, claims closed 4 gaps, and replays changed nothing.

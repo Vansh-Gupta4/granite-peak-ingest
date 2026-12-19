@@ -38,12 +38,25 @@ def _start_run(conn, tenant, kind, source, body, snapshot, page, rows_in):
     return run_id
 
 
-def _reject(conn, tenant, kind, run_id, row, reason):
+def _no_nul(v):
+    """Postgres text and jsonb cannot hold NUL; one stray byte must not fail a whole page."""
+    if isinstance(v, str):
+        return v.replace("\x00", "")
+    if isinstance(v, list):
+        return [_no_nul(x) for x in v]
+    if isinstance(v, dict):
+        return {_no_nul(k): _no_nul(x) for k, x in v.items()}
+    return v
+
+
+def _reject(conn, tenant, kind, run_id, row, reason, member_id=None, held=(False, None)):
+    """Dead-letter a row. Its explicit opt-out or death date is kept in columns, so it outlives payload expiry."""
     conn.execute(text(
-        "INSERT INTO rejects (tenant, row_hash, kind, reason, first_run, last_run, row_data) "
-        "VALUES (:t, :h, :k, :r, :run, :run, CAST(:d AS jsonb)) "
+        "INSERT INTO rejects (tenant, row_hash, kind, reason, first_run, last_run, row_data, member_id, held_dnc, held_deceased) "
+        "VALUES (:t, :h, :k, :r, :run, :run, CAST(:d AS jsonb), :m, :dnc, :dec) "
         "ON CONFLICT (tenant, row_hash) DO UPDATE SET last_run = EXCLUDED.last_run"),
-        {"t": tenant, "h": _hash(row), "k": kind, "r": reason, "run": run_id, "d": json.dumps(row, default=str)})
+        {"t": tenant, "h": _hash(row), "k": kind, "r": reason, "run": run_id, "d": json.dumps(row, default=str),
+         "m": member_id, "dnc": held[0], "dec": held[1]})
 
 
 def _finish_run(conn, tenant, run_id, counts):
@@ -76,6 +89,7 @@ def _run(tenant, kind, source, body, work):
 
 
 def ingest_members(tenant, body, source="veridian"):
+    body = _no_nul(body)
     if not isinstance(body, dict) or not isinstance(body.get("data"), list):
         raise BadPage("body must be an export page with a data list")
     try:
@@ -98,10 +112,13 @@ def _ingest_members(conn, tenant, body, source, snapshot, page):
             rec = rules.clean_member(row)
         except rules.Reject as why:
             counts["rejected"] += 1
-            _reject(conn, tenant, "members", run_id, row, str(why))
             mid = row.get("member_id") if isinstance(row, dict) else None
-            if isinstance(mid, str) and rules.MEMBER_ID.fullmatch(mid.strip()):
-                holds[mid.strip()] = rules.held_signals(row)  # fail closed even for bad rows
+            mid = mid.strip() if isinstance(mid, str) and rules.MEMBER_ID.fullmatch(mid.strip()) else None
+            held = rules.held_signals(row) if mid else (False, None)
+            _reject(conn, tenant, "members", run_id, row, str(why), mid, held)
+            if mid:  # fail closed even for bad rows; several bad rows for one member combine
+                old_dnc, old_dec = holds.get(mid, (False, None))
+                holds[mid] = (old_dnc or held[0], old_dec or held[1])
             continue
         rec["event_time"] = snapshot
         prev = incoming.get(rec["member_id"])
@@ -139,10 +156,9 @@ def _ingest_members(conn, tenant, body, source, snapshot, page):
 
 def _fold_earlier_rejects(conn, tenant, rec):
     """A rejected row that arrived before the member's first good row still opts them out (fail closed)."""
-    for (row,) in conn.execute(text(
-            "SELECT row_data FROM rejects WHERE tenant=:t AND kind='members' "
-            "AND btrim(row_data->>'member_id') = :m"), {"t": tenant, "m": rec["member_id"]}):
-        dnc, deceased = rules.held_signals(row)
+    for dnc, deceased in conn.execute(text(
+            "SELECT held_dnc, held_deceased FROM rejects WHERE tenant=:t AND kind='members' AND member_id = :m "
+            "AND (held_dnc OR held_deceased IS NOT NULL)"), {"t": tenant, "m": rec["member_id"]}):
         rec["dnc"] = rec["dnc"] or dnc
         rec["deceased_date"] = rec["deceased_date"] or deceased
 
@@ -181,6 +197,7 @@ def _write_source(conn, tenant, source, rec, insert):
 
 
 def ingest_claims(tenant, body):
+    body = _no_nul(body)
     if not isinstance(body, dict) or not isinstance(body.get("data"), list):
         raise BadPage("body must be a claims export with a data list")
     return _run(tenant, "claims", "veridian", body, lambda conn: _ingest_claims(conn, tenant, body))

@@ -107,6 +107,15 @@ def test_rejected_opt_out_applies_to_new_members_in_any_order(client):
         conn.execute(text("TRUNCATE " + ", ".join(db.TABLES)))
     load(client, h, [page([bad], n=1), page([good], n=2)])  # bad row arrives first
     assert lookup(client, h, "SYN-M-000001").json()["do_not_contact"] is True
+    with db.engine.begin() as conn:
+        conn.execute(text("TRUNCATE " + ", ".join(db.TABLES)))
+    tabbed = dict(bad, member_id="SYN-M-000001\t")  # same member, messy whitespace, earlier page
+    load(client, h, [page([tabbed], n=1), page([good], n=2)])
+    assert lookup(client, h, "SYN-M-000001").json()["do_not_contact"] is True
+    blank = {"member_id": "SYN-M-000001", "first_name": "", "last_name": "x"}
+    load(client, h, [page([member("SYN-M-000009", "Kim", "Known", phone="(555) 201-0009")], n=3),
+                     page([bad | {"member_id": "SYN-M-000009"}, blank | {"member_id": "SYN-M-000009"}], n=4)])
+    assert lookup(client, h, "SYN-M-000009").json()["do_not_contact"] is True  # second bad row can't undo the first
 
 
 def test_bad_optional_field_is_quarantined_not_a_page_failure(client):
@@ -120,6 +129,13 @@ def test_bad_optional_field_is_quarantined_not_a_page_failure(client):
     assert lookup(client, h, "SYN-M-000001").json()["do_not_contact"] is True
     reasons = client.get("/v1/status", headers=h).json()["rejects_by_reason"]
     assert reasons == {"members:bad_care_manager": 1}
+    nul = member("SYN-M-000003", "Nu", "Llbyte", phone="(555) 201-0003", cm="Alpha\u0000A.")
+    weird_year = member("SYN-M-000004", "Su", "Perscript", phone="(555) 201-0004", by="\u00b9\u2079\u2075\u2070")
+    r = client.post("/v1/ingest/members", headers=h, json=page([nul, weird_year], snapshot="2026-12-16", n=2))
+    assert r.status_code == 200 and (r.json()["inserted"], r.json()["rejected"]) == (1, 1)
+    assert lookup(client, h, "SYN-M-000003").json()["care_manager"] == "AlphaA."
+    assert lookup(client, h, "bad\u0000id").status_code == 422
+    assert call_list(client, h, cm="Alpha\u0000").status_code == 422
 
 
 def test_phone_consent_fails_closed(client):
@@ -127,8 +143,9 @@ def test_phone_consent_fails_closed(client):
     shapes = ["false", "N", 0, None, False]
     rows = [member(f"SYN-M-00010{i}", "Pat", f"Phone{chr(65 + i)}", phone=f"(555) 201-01{i:02d}",
                    prefs={"phone": v, "sms": False, "do_not_contact": False}) for i, v in enumerate(shapes)]
+    rows.append(member("SYN-M-000109", "Pat", "Phonemissing", phone="(555) 201-0109", prefs={"do_not_contact": False}))
     load(client, h, [page(rows)])
-    assert [lookup(client, h, r["member_id"]).json()["callable"] for r in rows] == [False] * 5
+    assert [lookup(client, h, r["member_id"]).json()["callable"] for r in rows] == [False] * 6
     for order in ((True, False), (False, True)):  # same snapshot disagrees: stricter wins either way
         with db.engine.begin() as conn:
             conn.execute(text("TRUNCATE " + ", ".join(db.TABLES)))
@@ -136,6 +153,27 @@ def test_phone_consent_fails_closed(client):
                                       prefs={"phone": ok, "do_not_contact": False})], n=i + 1)
                          for i, ok in enumerate(order)])
         assert lookup(client, h, "SYN-M-000001").json()["callable"] is False
+
+
+def test_us_format_contact_time_still_suppresses(client):
+    h = login(client)
+    load(client, h, [page([member("SYN-M-000001", "Ann", "Recentcall", last_contact="12/14/2026 10:00")])])
+    assert call_list(client, h, as_of="2026-12-15").json()["count"] == 0
+    assert call_list(client, h, as_of="2026-12-30").json()["count"] == 1
+
+
+def test_retention_purge_only_touches_own_tenant(client):
+    with db.engine.begin() as conn:
+        conn.execute(text("INSERT INTO raw_pages (tenant, body_hash, kind, received_at, body) "
+                          "VALUES ('tenant-b', 'old', 'members', now() - interval '100 days', '{}')"))
+    load(client, login(client), base_pages())  # tenant-a ingests; its purge must leave tenant-b alone
+    with db.engine.connect() as conn:
+        assert conn.execute(text("SELECT count(*) FROM raw_pages WHERE tenant='tenant-b'")).scalar() == 1
+
+
+def test_oversized_body_is_refused_before_parsing(client):
+    big = b'{"data": [' + b'"x",' * 600_000 + b'"x"]}'
+    assert client.post("/v1/ingest/members", content=big, headers={"Content-Type": "application/json"}).status_code == 413
 
 
 def test_member_without_usable_phone_is_not_callable(client):
@@ -196,6 +234,8 @@ def test_call_list_ranking_and_care_manager_matching(client):
     assert call_list(client, h, cm="Nobody N.").status_code == 404
     load(client, h, [page([member("SYN-M-000020", "Eva", "Umlaut", phone="(555) 201-0020", cm="Engström K.")], n=3)])
     assert call_list(client, h, cm="ENGSTROM  k.").json()["count"] == 1
+    from app import rules
+    assert rules.cm_key("\u30ac\u30c8\u30a6") != rules.cm_key("\u30ab\u30c8\u30a6")  # only Latin accents fold
     assert client.get("/v1/status", headers=h).json()["care_managers"]["Engström K."] == 1
 
 

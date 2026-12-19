@@ -12,7 +12,8 @@ SESSION_MINUTES = int(os.environ.get("SESSION_MINUTES", "15"))  # Nadia: session
 
 SUPPRESS_DAYS = int(os.environ.get("SUPPRESS_DAYS", "7"))  # skip members contacted this recently
 RAW_RETENTION_DAYS = int(os.environ.get("RAW_RETENTION_DAYS", "90"))  # raw payloads, Nadia to confirm
-ORPHAN_DAYS = 14  # claims for unknown members are reported after this many days
+ORPHAN_DAYS = 14
+MAX_BODY_BYTES = 2_000_000  # a vendor page is ~25 KB; refuse anything far larger before parsing it  # claims for unknown members are reported after this many days
 MEASURE_YEAR = 2026
 
 # Ranking (quality lead to confirm): GSD is an outcome measure, so it counts 3.

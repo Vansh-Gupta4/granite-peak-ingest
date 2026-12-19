@@ -56,6 +56,9 @@ async def request_log(request: Request, call_next):
     rid = uuid.uuid4().hex[:12]
     request.state.rid = rid
     start = time.perf_counter()
+    if int(request.headers.get("content-length") or 0) > config.MAX_BODY_BYTES:
+        return JSONResponse(status_code=413, content={"detail": "request body too large"},
+                            headers={"X-Request-ID": rid, "Cache-Control": "no-store"})
     route = lambda: getattr(request.scope.get("route"), "path", "unmatched")  # noqa: E731
     try:
         response = await call_next(request)
@@ -208,8 +211,11 @@ def resolve_golden(conn, tenant, ident):
     return found
 
 
+NO_NUL = r"^[^\x00]*$"
+
+
 class Lookup(BaseModel):
-    id: str = Field(min_length=3, max_length=64)
+    id: str = Field(min_length=3, max_length=64, pattern=NO_NUL)
 
 
 @app.post("/v1/members/lookup")
@@ -243,7 +249,7 @@ def search(req: Search, tenant: str = Depends(session_tenant)):
 
 
 @app.get("/v1/call-list")
-def call_list(care_manager: str = Query(min_length=1, max_length=80), as_of: str | None = None,
+def call_list(care_manager: str = Query(min_length=1, max_length=80, pattern=NO_NUL), as_of: str | None = None,
               limit: int = Query(18, ge=1, le=200), tenant: str = Depends(session_tenant)):
     try:
         day = rules.parse_date(as_of) or datetime.now(timezone.utc).date()
@@ -272,7 +278,7 @@ def call_list(care_manager: str = Query(min_length=1, max_length=80), as_of: str
 
 
 class Outcome(BaseModel):
-    id: str = Field(min_length=3, max_length=64)
+    id: str = Field(min_length=3, max_length=64, pattern=NO_NUL)
     outcome: str
     at: str | None = None
 
@@ -327,9 +333,9 @@ def status_for(tenant):
             "HAVING count(DISTINCT coalesce(match_key, '')) > 1 ORDER BY 1 LIMIT 50"), p)]
         counts["split_candidates"] = q("SELECT count(*) FROM (SELECT golden_id FROM source_members WHERE tenant=:t "
                                        "GROUP BY golden_id HAVING count(DISTINCT coalesce(match_key, '')) > 1) x")
-        managers = dict(conn.execute(text(
-            "SELECT care_manager, count(*) FROM golden_members WHERE tenant=:t AND care_manager IS NOT NULL "
-            "GROUP BY 1 ORDER BY 1"), p).all())
+        managers = dict(conn.execute(text(  # grouped the way the call list matches names
+            "SELECT min(care_manager), count(*) FROM golden_members WHERE tenant=:t AND care_manager IS NOT NULL "
+            "GROUP BY cm_key ORDER BY 1"), p).all())
         runs = [dict(r) for r in conn.execute(text(
             "SELECT run_id, kind, source, snapshot_date, page, replay, status, rows_in, inserted, updated, "
             "unchanged, rejected, started_at FROM ingest_runs WHERE tenant=:t ORDER BY run_id DESC LIMIT 20"),

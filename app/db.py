@@ -57,7 +57,11 @@ CREATE TABLE IF NOT EXISTS rejects (
   tenant text NOT NULL, row_hash text NOT NULL, kind text NOT NULL, reason text NOT NULL,
   first_run bigint NOT NULL, last_run bigint NOT NULL, row_data jsonb NOT NULL,
   PRIMARY KEY (tenant, row_hash));
-CREATE INDEX IF NOT EXISTS rejects_member ON rejects (tenant, (btrim(row_data->>'member_id')));
+ALTER TABLE rejects ADD COLUMN IF NOT EXISTS member_id text;
+ALTER TABLE rejects ADD COLUMN IF NOT EXISTS held_dnc boolean NOT NULL DEFAULT false;
+ALTER TABLE rejects ADD COLUMN IF NOT EXISTS held_deceased text;
+DROP INDEX IF EXISTS rejects_member;
+CREATE INDEX IF NOT EXISTS rejects_by_member ON rejects (tenant, member_id);
 """
 
 TABLES = ("raw_pages", "ingest_runs", "source_members", "golden_members", "claims", "outcomes", "rejects")
