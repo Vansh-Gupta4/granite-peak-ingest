@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS golden_members (
   consent_unknown boolean NOT NULL, score int NOT NULL,
   PRIMARY KEY (tenant, golden_id));
 CREATE INDEX IF NOT EXISTS gm_call_list ON golden_members (tenant, cm_key, score DESC);
+CREATE INDEX IF NOT EXISTS gm_phone ON golden_members (tenant, phone10);
 CREATE TABLE IF NOT EXISTS claims (
   tenant text NOT NULL, member_id text NOT NULL, code text NOT NULL, service_date date NOT NULL,
   received_date date, note text, first_seen timestamptz NOT NULL DEFAULT now(),
