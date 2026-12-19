@@ -1,0 +1,17 @@
+# Render blueprint: one web service built from the Dockerfile + one Postgres database.
+services:
+  - type: web
+    name: granite-peak-ingest
+    runtime: docker
+    plan: free
+    healthCheckPath: /readyz
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase: { name: granite-peak-db, property: connectionString }
+      - key: APP_SECRET
+        generateValue: true
+      - key: TENANT_KEYS   # set in the dashboard: "granite-peak:<key>,demo-other:<key>"
+        sync: false
+databases:
+  - name: granite-peak-db
+    plan: free

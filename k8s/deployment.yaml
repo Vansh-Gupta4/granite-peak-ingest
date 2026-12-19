@@ -1,0 +1,43 @@
+# Example production manifest (not used by the Render demo).
+apiVersion: v1
+kind: Secret
+metadata: { name: granite-peak-ingest }
+type: Opaque
+stringData:                     # replace via your secret manager; never commit real values
+  DATABASE_URL: postgresql://user:password@postgres:5432/granite
+  APP_SECRET: change-me
+  TENANT_KEYS: granite-peak:change-me
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: granite-peak-ingest, labels: { app: granite-peak-ingest } }
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: granite-peak-ingest } }
+  template:
+    metadata: { labels: { app: granite-peak-ingest } }
+    spec:
+      securityContext: { runAsNonRoot: true, runAsUser: 10001 }
+      containers:
+        - name: api
+          image: ghcr.io/vansh-gupta4/granite-peak-ingest:latest
+          ports: [{ containerPort: 8000 }]
+          envFrom: [{ secretRef: { name: granite-peak-ingest } }]
+          resources:
+            requests: { cpu: 250m, memory: 256Mi }
+            limits: { cpu: "1", memory: 512Mi }
+          livenessProbe:
+            httpGet: { path: /healthz, port: 8000 }
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: { path: /readyz, port: 8000 }
+            periodSeconds: 5
+            failureThreshold: 3
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: granite-peak-ingest }
+spec:
+  selector: { app: granite-peak-ingest }
+  ports: [{ port: 80, targetPort: 8000 }]
