@@ -12,7 +12,8 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
+from fastapi.security import HTTPBasic, HTTPBearer
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
@@ -55,14 +56,15 @@ async def request_log(request: Request, call_next):
     rid = uuid.uuid4().hex[:12]
     request.state.rid = rid
     start = time.perf_counter()
+    route = lambda: getattr(request.scope.get("route"), "path", "unmatched")  # noqa: E731
     try:
         response = await call_next(request)
     except Exception as exc:  # noqa: BLE001 - log the class only: DB errors can quote member values
-        log.error({"event": "error", "rid": rid, "path": request.url.path, "error": type(exc).__name__})
+        log.error({"event": "error", "rid": rid, "path": route(), "error": type(exc).__name__})
         response = JSONResponse(status_code=500, content={"detail": "internal error", "request_id": rid})
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Request-ID"] = rid
-    log.info({"event": "request", "rid": rid, "method": request.method, "path": request.url.path,
+    log.info({"event": "request", "rid": rid, "method": request.method, "path": route(),
               "status": response.status_code, "ms": round((time.perf_counter() - start) * 1000, 1)})
     return response
 
@@ -84,20 +86,25 @@ def _sign(payload):
     return hmac.new(config.APP_SECRET, payload.encode(), hashlib.sha256).hexdigest()
 
 
-def basic_tenant(request: Request):
+def check_key(tenant, key):
+    expected = config.TENANT_KEYS.get(tenant)
+    return bool(expected) and hmac.compare_digest(expected.encode(), str(key).encode())
+
+
+def basic_tenant(request: Request, _=Depends(HTTPBasic(auto_error=False))):
+    """Admin page and metrics only (counts, no PHI). This credential cannot mint API sessions."""
     header = request.headers.get("authorization", "")
     if header.lower().startswith("basic "):
         try:
             tenant, _, key = base64.b64decode(header[6:]).decode().partition(":")
         except ValueError:
             tenant, key = "", ""
-        expected = config.TENANT_KEYS.get(tenant)
-        if expected and hmac.compare_digest(expected.encode(), key.encode()):
+        if check_key(tenant, key):
             return tenant
-    raise HTTPException(401, "invalid credentials", headers={"WWW-Authenticate": 'Basic realm="granite"'})
+    raise HTTPException(401, "invalid credentials", headers={"WWW-Authenticate": 'Basic realm="granite-admin"'})
 
 
-def session_tenant(request: Request):
+def session_tenant(request: Request, _=Depends(HTTPBearer(auto_error=False))):
     header = request.headers.get("authorization", "")
     if header.lower().startswith("bearer "):
         token = header[7:].strip()
@@ -105,15 +112,25 @@ def session_tenant(request: Request):
         try:
             payload = base64.urlsafe_b64decode(payload_b64.encode()).decode()
             tenant, exp = payload.rsplit("|", 1)
-            if hmac.compare_digest(_sign(payload), sig) and int(exp) > time.time() and tenant in config.TENANT_KEYS:
+            if (hmac.compare_digest(_sign(payload).encode(), sig.encode())
+                    and int(exp) > time.time() and tenant in config.TENANT_KEYS):
                 return tenant
-        except ValueError:
+        except (ValueError, TypeError):
             pass
     raise HTTPException(401, "missing, invalid or expired session token")
 
 
+class Login(BaseModel):
+    tenant: str = Field(min_length=1, max_length=64)
+    key: str = Field(min_length=1, max_length=256)
+
+
 @app.post("/v1/session")
-def create_session(tenant: str = Depends(basic_tenant)):
+def create_session(req: Login):
+    """Key in the body, not Basic auth: a browser that cached admin credentials can't mint a session."""
+    if not check_key(req.tenant, req.key):
+        raise HTTPException(401, "invalid credentials")
+    tenant = req.tenant
     exp = int(time.time()) + config.SESSION_MINUTES * 60
     payload = f"{tenant}|{exp}"
     token = base64.urlsafe_b64encode(payload.encode()).decode() + "." + _sign(payload)
@@ -121,6 +138,12 @@ def create_session(tenant: str = Depends(basic_tenant)):
 
 
 # ---------- health ----------
+@app.get("/", include_in_schema=False)
+def root():
+    return RedirectResponse("/docs")
+
+
+
 @app.get("/healthz")
 def healthz():
     return {"status": "ok"}
@@ -153,8 +176,13 @@ def ingest_claims(body: dict = Body(...), tenant: str = Depends(session_tenant))
 
 
 # ---------- reads ----------
+# Callable = not opted out, not deceased, phone consent, a usable phone, and something to close.
+CALLABLE_SQL = "NOT dnc AND NOT deceased AND phone_ok AND phone10 IS NOT NULL AND cardinality(open_gaps) > 0"
+
+
 def golden_view(row):
-    callable_ = not (row["dnc"] or row["deceased"]) and row["phone_ok"] and bool(row["open_gaps"])
+    callable_ = (not (row["dnc"] or row["deceased"]) and row["phone_ok"] and row["phone10"] is not None
+                 and bool(row["open_gaps"]))
     return {
         "golden_id": row["golden_id"], "member_ids": row["member_ids"],
         "first_name": row["first_name"], "last_name": row["last_name"], "birth_year": row["birth_year"],
@@ -230,8 +258,7 @@ def call_list(care_manager: str = Query(min_length=1, max_length=80), as_of: str
         rows = conn.execute(text(
             "SELECT g.*, EXISTS (SELECT 1 FROM golden_members s WHERE s.tenant = g.tenant "
             "  AND s.phone10 = g.phone10 AND s.golden_id <> g.golden_id AND (s.dnc OR s.deceased)) AS shared "
-            "FROM golden_members g WHERE g.tenant=:t AND g.cm_key=:c AND NOT g.dnc AND NOT g.deceased "
-            "AND g.phone_ok AND cardinality(g.open_gaps) > 0 "
+            f"FROM golden_members g WHERE g.tenant=:t AND g.cm_key=:c AND {CALLABLE_SQL} "
             "AND (g.last_contact_at IS NULL OR g.last_contact_at < :cutoff) "
             "ORDER BY g.score DESC, g.last_contact_at ASC NULLS FIRST, g.golden_id LIMIT :n"),
             {"t": tenant, "c": cm, "cutoff": cutoff, "n": limit}).mappings().all()
@@ -273,8 +300,7 @@ def status_for(tenant):
             "source_records": q("SELECT count(*) FROM source_members WHERE tenant=:t"),
             "golden_records": q("SELECT count(*) FROM golden_members WHERE tenant=:t"),
             "merged_clusters": q("SELECT count(*) FROM golden_members WHERE tenant=:t AND cardinality(member_ids) > 1"),
-            "callable": q("SELECT count(*) FROM golden_members WHERE tenant=:t AND NOT dnc AND NOT deceased "
-                          "AND phone_ok AND cardinality(open_gaps) > 0"),
+            "callable": q(f"SELECT count(*) FROM golden_members WHERE tenant=:t AND {CALLABLE_SQL}"),
             "do_not_contact": q("SELECT count(*) FROM golden_members WHERE tenant=:t AND dnc"),
             "consent_unknown": q("SELECT count(*) FROM golden_members WHERE tenant=:t AND consent_unknown"),
             "deceased": q("SELECT count(*) FROM golden_members WHERE tenant=:t AND deceased"),
@@ -290,18 +316,26 @@ def status_for(tenant):
         }
         reasons = dict(conn.execute(text(
             "SELECT kind || ':' || reason, count(*) FROM rejects WHERE tenant=:t GROUP BY 1 ORDER BY 1"), p).all())
-        review = [list(r) for r in conn.execute(text(
-            "SELECT DISTINCT a.golden_id, b.golden_id FROM source_members a JOIN source_members b "
-            "ON a.tenant=b.tenant AND a.last_norm=b.last_norm AND a.birth_year=b.birth_year "
-            "AND a.golden_id < b.golden_id AND (a.first_canon=b.first_canon OR a.phone10=b.phone10) "
-            "WHERE a.tenant=:t ORDER BY 1, 2 LIMIT 50"), p).all()]
+        pairs = ("SELECT DISTINCT a.golden_id AS g1, b.golden_id AS g2 FROM source_members a JOIN source_members b "
+                 "ON a.tenant=b.tenant AND a.last_norm=b.last_norm AND a.birth_year=b.birth_year "
+                 "AND a.golden_id < b.golden_id AND (a.first_canon=b.first_canon OR a.phone10=b.phone10) "
+                 "WHERE a.tenant=:t")
+        review = [list(r) for r in conn.execute(text(pairs + " ORDER BY 1, 2 LIMIT 50"), p).all()]
+        counts["review_candidates"] = q(f"SELECT count(*) FROM ({pairs}) x")
+        splits = [r[0] for r in conn.execute(text(
+            "SELECT golden_id FROM source_members WHERE tenant=:t GROUP BY golden_id "
+            "HAVING count(DISTINCT coalesce(match_key, '')) > 1 ORDER BY 1 LIMIT 50"), p)]
+        counts["split_candidates"] = q("SELECT count(*) FROM (SELECT golden_id FROM source_members WHERE tenant=:t "
+                                       "GROUP BY golden_id HAVING count(DISTINCT coalesce(match_key, '')) > 1) x")
+        managers = dict(conn.execute(text(
+            "SELECT care_manager, count(*) FROM golden_members WHERE tenant=:t AND care_manager IS NOT NULL "
+            "GROUP BY 1 ORDER BY 1"), p).all())
         runs = [dict(r) for r in conn.execute(text(
             "SELECT run_id, kind, source, snapshot_date, page, replay, status, rows_in, inserted, updated, "
             "unchanged, rejected, started_at FROM ingest_runs WHERE tenant=:t ORDER BY run_id DESC LIMIT 20"),
             p).mappings()]
-    counts["review_candidates"] = len(review)
-    return {"tenant": tenant, "counts": counts, "rejects_by_reason": reasons,
-            "review_pairs": review, "recent_runs": runs}
+    return {"tenant": tenant, "counts": counts, "rejects_by_reason": reasons, "care_managers": managers,
+            "review_pairs": review, "split_candidates": splits, "recent_runs": runs}
 
 
 @app.get("/v1/status")
@@ -315,6 +349,7 @@ def admin(tenant: str = Depends(basic_tenant)):
     esc = lambda v: html.escape(str(v))  # noqa: E731 - vendor strings are untrusted
     counts = "".join(f"<tr><td>{esc(k)}</td><td>{esc(v)}</td></tr>" for k, v in s["counts"].items())
     reasons = "".join(f"<tr><td>{esc(k)}</td><td>{esc(v)}</td></tr>" for k, v in s["rejects_by_reason"].items())
+    managers = "".join(f"<tr><td>{esc(k)}</td><td>{esc(v)}</td></tr>" for k, v in s["care_managers"].items())
     cols = ["run_id", "kind", "snapshot_date", "page", "replay", "status", "rows_in", "inserted", "updated",
             "unchanged", "rejected", "started_at"]
     runs = "".join("<tr>" + "".join(f"<td>{esc(r[c])}</td>" for c in cols) + "</tr>" for r in s["recent_runs"])
@@ -323,6 +358,7 @@ def admin(tenant: str = Depends(basic_tenant)):
 td,th{{border:1px solid #ccc;padding:4px 8px;text-align:left}}th{{background:#f3f3f3}}</style>
 <h1>Ingest status: {esc(tenant)}</h1><p>Counts and reason codes only. No member data is shown here.</p>
 <h2>Counts</h2><table>{counts}</table>
+<h2>Care managers (members)</h2><table>{managers}</table>
 <h2>Rejects by reason</h2><table>{reasons or '<tr><td>none</td></tr>'}</table>
 <h2>Recent ingest runs</h2><table><tr>{''.join(f'<th>{c}</th>' for c in cols)}</tr>{runs}</table>"""
 

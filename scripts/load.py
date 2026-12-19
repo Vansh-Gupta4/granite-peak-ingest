@@ -3,7 +3,6 @@
 Re-running is always safe (ingest is idempotent), so "resume" = run it again.
 Usage: TENANT=granite-peak TENANT_KEY=... python scripts/load.py https://host data/members_page_*.json data/recent_claims.json
 """
-import base64
 import json
 import os
 import sys
@@ -32,8 +31,7 @@ def call(url, body=None, headers=None, attempts=6):
 
 
 def main(base, files):
-    basic = base64.b64encode(f'{os.environ["TENANT"]}:{os.environ["TENANT_KEY"]}'.encode()).decode()
-    token = call(f"{base}/v1/session", headers={"Authorization": "Basic " + basic})["token"]
+    token = call(f"{base}/v1/session", {"tenant": os.environ["TENANT"], "key": os.environ["TENANT_KEY"]})["token"]
     auth = {"Authorization": "Bearer " + token}
     for path in files:
         kind = "claims" if "claim" in os.path.basename(path) else "members"

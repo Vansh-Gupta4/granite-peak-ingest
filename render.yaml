@@ -15,3 +15,4 @@ services:
 databases:
   - name: granite-peak-db
     plan: free
+    ipAllowList: []   # no public access: only the web service, over Render's private network

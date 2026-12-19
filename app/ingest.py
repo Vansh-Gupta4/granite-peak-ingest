@@ -1,7 +1,6 @@
 """Ingest pages and claims; recompute only the golden records a write touched."""
 import hashlib
 import json
-from datetime import date
 
 from sqlalchemy import text
 
@@ -47,12 +46,33 @@ def _reject(conn, tenant, kind, run_id, row, reason):
         {"t": tenant, "h": _hash(row), "k": kind, "r": reason, "run": run_id, "d": json.dumps(row, default=str)})
 
 
-def _finish_run(conn, run_id, counts):
+def _finish_run(conn, tenant, run_id, counts):
     conn.execute(text(
         "UPDATE ingest_runs SET status='done', inserted=:inserted, updated=:updated, "
         "unchanged=:unchanged, rejected=:rejected WHERE run_id=:id"), dict(counts, id=run_id))
-    conn.execute(text("DELETE FROM raw_pages WHERE received_at < now() - make_interval(days => :d)"),
-                 {"d": config.RAW_RETENTION_DAYS})
+    p = {"t": tenant, "d": config.RAW_RETENTION_DAYS}
+    conn.execute(text("DELETE FROM raw_pages WHERE tenant=:t AND received_at < now() - make_interval(days => :d)"), p)
+    conn.execute(text(
+        "UPDATE rejects SET row_data = '{}'::jsonb WHERE tenant=:t AND row_data <> '{}'::jsonb AND last_run IN "
+        "(SELECT run_id FROM ingest_runs WHERE tenant=:t AND started_at < now() - make_interval(days => :d))"), p)
+
+
+def _run(tenant, kind, source, body, work):
+    """One transaction per page under the tenant lock. A failure still leaves a 'failed' run for the admin view."""
+    try:
+        with engine.begin() as conn:
+            lock_tenant(conn, tenant)
+            return work(conn)
+    except Exception:
+        try:
+            with engine.begin() as conn:
+                conn.execute(text(
+                    "INSERT INTO ingest_runs (tenant, kind, source, body_hash, replay, status, rows_in) "
+                    "VALUES (:t, :k, :s, :h, false, 'failed', :n)"),
+                    {"t": tenant, "k": kind, "s": source, "h": _hash(body), "n": len(body["data"])})
+        except Exception:  # noqa: BLE001 - the original error matters more
+            pass
+        raise
 
 
 def ingest_members(tenant, body, source="veridian"):
@@ -65,54 +85,66 @@ def ingest_members(tenant, body, source="veridian"):
     if snapshot is None:
         raise BadPage("snapshot_date missing or unparseable")
     page = body.get("page") if isinstance(body.get("page"), int) else None
+    return _run(tenant, "members", source, body,
+                lambda conn: _ingest_members(conn, tenant, body, source, snapshot, page))
+
+
+def _ingest_members(conn, tenant, body, source, snapshot, page):
     counts = {"inserted": 0, "updated": 0, "unchanged": 0, "rejected": 0}
-    with engine.begin() as conn:
-        lock_tenant(conn, tenant)
-        run_id = _start_run(conn, tenant, "members", source, body, snapshot, page, len(body["data"]))
-        incoming, holds = {}, {}
-        for row in body["data"]:
-            try:
-                rec = rules.clean_member(row)
-            except rules.Reject as why:
-                counts["rejected"] += 1
-                _reject(conn, tenant, "members", run_id, row, str(why))
-                mid = row.get("member_id") if isinstance(row, dict) else None
-                if isinstance(mid, str) and rules.MEMBER_ID.fullmatch(mid.strip()):
-                    holds[mid.strip()] = rules.held_signals(row)  # fail closed even for bad rows
-                continue
-            rec["event_time"] = snapshot
-            prev = incoming.get(rec["member_id"])
-            incoming[rec["member_id"]] = rules.merge_versions(prev, rec) if prev else rec
-        touched = set()
-        existing = _load_sources(conn, tenant, source, list(incoming) + list(holds))
-        for mid, new in incoming.items():
-            old = existing.get(mid)
-            if old is None:
-                new["golden_id"] = _golden_for_key(conn, tenant, new["match_key"], source, mid)
-                _write_source(conn, tenant, source, new, insert=True)
-                counts["inserted"] += 1
-                touched.add(new["golden_id"])
-                continue
-            merged = rules.merge_versions(old, new)
-            if any(merged[c] != old[c] for c in MEMBER_COLS):
-                merged["golden_id"] = old["golden_id"]  # golden IDs are sticky
-                _write_source(conn, tenant, source, merged, insert=False)
-                counts["updated"] += 1
-                touched.add(old["golden_id"])
-            else:
-                counts["unchanged"] += 1
-        for mid, (dnc, deceased) in holds.items():
-            old = existing.get(mid)
-            if old and (dnc and not old["dnc"] or deceased and not old["deceased_date"]):
-                conn.execute(text(
-                    "UPDATE source_members SET dnc = dnc OR :dnc, "
-                    "deceased_date = COALESCE(deceased_date, :dec), updated_at = now() "
-                    "WHERE tenant=:t AND source=:s AND member_id=:m"),
-                    {"dnc": dnc, "dec": deceased, "t": tenant, "s": source, "m": mid})
-                touched.add(old["golden_id"])
-        recompute(conn, tenant, touched)
-        _finish_run(conn, run_id, counts)
-        return dict(counts, run_id=run_id, **totals(conn, tenant))
+    run_id = _start_run(conn, tenant, "members", source, body, snapshot, page, len(body["data"]))
+    incoming, holds = {}, {}
+    for row in body["data"]:
+        try:
+            rec = rules.clean_member(row)
+        except rules.Reject as why:
+            counts["rejected"] += 1
+            _reject(conn, tenant, "members", run_id, row, str(why))
+            mid = row.get("member_id") if isinstance(row, dict) else None
+            if isinstance(mid, str) and rules.MEMBER_ID.fullmatch(mid.strip()):
+                holds[mid.strip()] = rules.held_signals(row)  # fail closed even for bad rows
+            continue
+        rec["event_time"] = snapshot
+        prev = incoming.get(rec["member_id"])
+        incoming[rec["member_id"]] = rules.merge_versions(prev, rec) if prev else rec
+    touched = set()
+    existing = _load_sources(conn, tenant, source, list(incoming))
+    # Updates first, then inserts by member_id: row order inside a page can't change who merges.
+    for mid, new in sorted(incoming.items(), key=lambda kv: (kv[0] not in existing, kv[0])):
+        old = existing.get(mid)
+        if old is None:
+            _fold_earlier_rejects(conn, tenant, new)
+            new["golden_id"] = _golden_for_key(conn, tenant, new["match_key"], source, mid)
+            _write_source(conn, tenant, source, new, insert=True)
+            counts["inserted"] += 1
+            touched.add(new["golden_id"])
+            continue
+        merged = rules.merge_versions(old, new)
+        if any(merged[c] != old[c] for c in MEMBER_COLS):
+            merged["golden_id"] = old["golden_id"]  # golden IDs are sticky
+            _write_source(conn, tenant, source, merged, insert=False)
+            counts["updated"] += 1
+            touched.add(old["golden_id"])
+        else:
+            counts["unchanged"] += 1
+    for mid, (dnc, deceased) in holds.items():  # applied to the state after this page's writes
+        touched.update(r[0] for r in conn.execute(text(
+            "UPDATE source_members SET dnc = dnc OR :dnc, deceased_date = COALESCE(deceased_date, :dec), "
+            "updated_at = now() WHERE tenant=:t AND source=:s AND member_id=:m "
+            "AND ((:dnc AND NOT dnc) OR (deceased_date IS NULL AND CAST(:dec AS text) IS NOT NULL)) "
+            "RETURNING golden_id"), {"dnc": dnc, "dec": deceased, "t": tenant, "s": source, "m": mid}))
+    recompute(conn, tenant, touched)
+    _finish_run(conn, tenant, run_id, counts)
+    return dict(counts, run_id=run_id, **totals(conn, tenant))
+
+
+def _fold_earlier_rejects(conn, tenant, rec):
+    """A rejected row that arrived before the member's first good row still opts them out (fail closed)."""
+    for (row,) in conn.execute(text(
+            "SELECT row_data FROM rejects WHERE tenant=:t AND kind='members' "
+            "AND btrim(row_data->>'member_id') = :m"), {"t": tenant, "m": rec["member_id"]}):
+        dnc, deceased = rules.held_signals(row)
+        rec["dnc"] = rec["dnc"] or dnc
+        rec["deceased_date"] = rec["deceased_date"] or deceased
 
 
 def _load_sources(conn, tenant, source, member_ids):
@@ -151,43 +183,48 @@ def _write_source(conn, tenant, source, rec, insert):
 def ingest_claims(tenant, body):
     if not isinstance(body, dict) or not isinstance(body.get("data"), list):
         raise BadPage("body must be a claims export with a data list")
+    return _run(tenant, "claims", "veridian", body, lambda conn: _ingest_claims(conn, tenant, body))
+
+
+def _ingest_claims(conn, tenant, body):
     counts = {"inserted": 0, "updated": 0, "unchanged": 0, "rejected": 0}
-    with engine.begin() as conn:
-        lock_tenant(conn, tenant)
-        run_id = _start_run(conn, tenant, "claims", "veridian", body, None, None, len(body["data"]))
-        new_members = set()
-        for row in body["data"]:
-            try:
-                if not isinstance(row, dict):
-                    raise rules.Reject("not_an_object")
-                mid, code = row.get("member_id"), row.get("code")
-                if not (isinstance(mid, str) and rules.MEMBER_ID.fullmatch(mid.strip())):
-                    raise rules.Reject("bad_member_id")
-                if not (isinstance(code, str) and code.strip()):
-                    raise rules.Reject("missing_code")
-                service = rules.parse_date(row.get("service_date"))
-                if service is None:
-                    raise rules.Reject("missing_service_date")
-                received = rules.parse_date(row.get("received_date"))
-            except (rules.Reject, ValueError) as why:
-                counts["rejected"] += 1
-                reason = str(why) if isinstance(why, rules.Reject) else "bad_date"
-                _reject(conn, tenant, "claims", run_id, row, reason)
-                continue
-            added = conn.execute(text(
-                "INSERT INTO claims (tenant, member_id, code, service_date, received_date, note) "
-                "VALUES (:t, :m, :c, :sd, :rd, :n) ON CONFLICT DO NOTHING"),
-                {"t": tenant, "m": mid.strip(), "c": code.strip().upper(), "sd": service, "rd": received,
-                 "n": row.get("note")}).rowcount
-            counts["inserted" if added else "unchanged"] += 1
-            if added:
-                new_members.add(mid.strip())
-        touched = {r[0] for r in conn.execute(text(
-            "SELECT DISTINCT golden_id FROM source_members WHERE tenant=:t AND member_id = ANY(:ids)"),
-            {"t": tenant, "ids": list(new_members)})}
-        recompute(conn, tenant, touched)
-        _finish_run(conn, run_id, counts)
-        return dict(counts, run_id=run_id, **totals(conn, tenant))
+    run_id = _start_run(conn, tenant, "claims", "veridian", body, None, None, len(body["data"]))
+    new_members = set()
+    for row in body["data"]:
+        try:
+            if not isinstance(row, dict):
+                raise rules.Reject("not_an_object")
+            mid, code = row.get("member_id"), row.get("code")
+            if not (isinstance(mid, str) and rules.MEMBER_ID.fullmatch(mid.strip())):
+                raise rules.Reject("bad_member_id")
+            if not (isinstance(code, str) and code.strip()):
+                raise rules.Reject("missing_code")
+            service = rules.parse_date(row.get("service_date"))
+            if service is None:
+                raise rules.Reject("missing_service_date")
+        except (rules.Reject, ValueError) as why:
+            counts["rejected"] += 1
+            reason = str(why) if isinstance(why, rules.Reject) else "bad_date"
+            _reject(conn, tenant, "claims", run_id, row, reason)
+            continue
+        try:
+            received = rules.parse_date(row.get("received_date"))
+        except ValueError:
+            received = None  # informational only
+        added = conn.execute(text(
+            "INSERT INTO claims (tenant, member_id, code, service_date, received_date, note) "
+            "VALUES (:t, :m, :c, :sd, :rd, :n) ON CONFLICT DO NOTHING"),
+            {"t": tenant, "m": mid.strip(), "c": code.strip().upper(), "sd": service, "rd": received,
+             "n": row.get("note")}).rowcount
+        counts["inserted" if added else "unchanged"] += 1
+        if added:
+            new_members.add(mid.strip())
+    touched = {r[0] for r in conn.execute(text(
+        "SELECT DISTINCT golden_id FROM source_members WHERE tenant=:t AND member_id = ANY(:ids)"),
+        {"t": tenant, "ids": list(new_members)})}
+    recompute(conn, tenant, touched)
+    _finish_run(conn, tenant, run_id, counts)
+    return dict(counts, run_id=run_id, **totals(conn, tenant))
 
 
 def recompute(conn, tenant, golden_ids):
@@ -237,7 +274,8 @@ def build_golden(members, claims, outcomes):
               if config.CLAIM_CODE_TO_MEASURE.get(c["code"]) in gaps
               and c["service_date"] > latest and c["service_date"].year == config.MEASURE_YEAR}
     open_gaps = sorted(gaps - closed)
-    last_at, last_outcome = survivor["last_contact_at"], survivor["last_contact_outcome"]
+    contact = max(members, key=lambda m: (m["last_contact_at"] or rules.EPOCH, m["member_id"]))
+    last_at, last_outcome = contact["last_contact_at"], contact["last_contact_outcome"]
     for o in outcomes:
         if last_at is None or o["at"] > last_at:
             last_at, last_outcome = o["at"], o["outcome"]
@@ -275,6 +313,3 @@ def add_outcome(tenant, golden_id, outcome, at):
         recompute(conn, tenant, {golden_id})
         return bool(added)
 
-
-def as_date(value):
-    return value if isinstance(value, date) else rules.parse_date(value)

@@ -30,7 +30,7 @@ def test_replay_changes_nothing(client):
     first = load(client, h, base_pages())
     before = (golden_table(), client.get("/v1/status", headers=h).json()["counts"])
     again = load(client, h, base_pages())
-    assert [r["inserted"] for r in first] == [5, 5] and [r["rejected"] for r in first] == [1, 0]
+    assert [r["inserted"] for r in first] == [4, 6] and [r["rejected"] for r in first] == [1, 0]
     assert all(r["inserted"] == 0 and r["updated"] == 0 for r in again)
     after = (golden_table(), client.get("/v1/status", headers=h).json()["counts"])
     assert after[0] == before[0]
@@ -39,12 +39,27 @@ def test_replay_changes_nothing(client):
 
 def test_reverse_arrival_order_gives_same_golden_table(client):
     h = login(client)
-    load(client, h, base_pages())
+    load(client, h, base_pages())  # the merged pair spans both pages
     forward = golden_table()
     with db.engine.begin() as conn:
         conn.execute(text("TRUNCATE " + ", ".join(db.TABLES)))
-    load(client, h, list(reversed(base_pages())))
+    reversed_pages = [dict(p, data=list(reversed(p["data"]))) for p in reversed(base_pages())]
+    load(client, h, reversed_pages)  # pages and the rows inside them both reversed
     assert golden_table() == forward
+
+
+def test_concurrent_replays_are_safe():
+    import threading
+    threads = [threading.Thread(target=ingest.ingest_members, args=("tenant-a", p))
+               for _ in range(4) for p in base_pages()]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    parallel = golden_table()
+    with db.engine.begin() as conn:
+        conn.execute(text("TRUNCATE " + ", ".join(db.TABLES)))
+    for p in base_pages():
+        ingest.ingest_members("tenant-a", p)
+    assert parallel == golden_table() and len(parallel) == 9
 
 
 def test_older_snapshot_cannot_overwrite_newer(client):
@@ -80,6 +95,56 @@ def test_rejected_row_still_applies_explicit_safety_signal(client):
     assert lookup(client, h, "SYN-M-000001").json()["do_not_contact"] is True
 
 
+def test_rejected_opt_out_applies_to_new_members_in_any_order(client):
+    h = login(client)
+    good = member("SYN-M-000001", "Ann", "Timely")
+    bad = {"member_id": "SYN-M-000001", "first_name": "", "contact_prefs": {"do_not_contact": True}}
+    first = load(client, h, [page([good, bad])])[0]  # same page, member not seen before
+    assert lookup(client, h, "SYN-M-000001").json()["do_not_contact"] is True
+    again = load(client, h, [page([good, bad])])[0]
+    assert (first["inserted"], again["inserted"], again["updated"], again["unchanged"]) == (1, 0, 0, 1)
+    with db.engine.begin() as conn:
+        conn.execute(text("TRUNCATE " + ", ".join(db.TABLES)))
+    load(client, h, [page([bad], n=1), page([good], n=2)])  # bad row arrives first
+    assert lookup(client, h, "SYN-M-000001").json()["do_not_contact"] is True
+
+
+def test_bad_optional_field_is_quarantined_not_a_page_failure(client):
+    h = login(client)
+    load(client, h, [page([member("SYN-M-000001", "Ann", "Timely")])])
+    odd = member("SYN-M-000002", "Bo", "Oddtype")
+    odd["care_manager"] = 123
+    r = client.post("/v1/ingest/members", headers=h, json=page(
+        [member("SYN-M-000001", "Ann", "Timely", dnc=True), odd], snapshot="2026-12-15"))
+    assert r.status_code == 200 and r.json()["rejected"] == 1
+    assert lookup(client, h, "SYN-M-000001").json()["do_not_contact"] is True
+    reasons = client.get("/v1/status", headers=h).json()["rejects_by_reason"]
+    assert reasons == {"members:bad_care_manager": 1}
+
+
+def test_phone_consent_fails_closed(client):
+    h = login(client)
+    shapes = ["false", "N", 0, None, False]
+    rows = [member(f"SYN-M-00010{i}", "Pat", f"Phone{chr(65 + i)}", phone=f"(555) 201-01{i:02d}",
+                   prefs={"phone": v, "sms": False, "do_not_contact": False}) for i, v in enumerate(shapes)]
+    load(client, h, [page(rows)])
+    assert [lookup(client, h, r["member_id"]).json()["callable"] for r in rows] == [False] * 5
+    for order in ((True, False), (False, True)):  # same snapshot disagrees: stricter wins either way
+        with db.engine.begin() as conn:
+            conn.execute(text("TRUNCATE " + ", ".join(db.TABLES)))
+        load(client, h, [page([member("SYN-M-000001", "Ann", "Timely", cm=f"Alpha A.{i}" if i else "Alpha A.",
+                                      prefs={"phone": ok, "do_not_contact": False})], n=i + 1)
+                         for i, ok in enumerate(order)])
+        assert lookup(client, h, "SYN-M-000001").json()["callable"] is False
+
+
+def test_member_without_usable_phone_is_not_callable(client):
+    h = login(client)
+    load(client, h, [page([member("SYN-M-000001", "Ann", "Nophone", phone="n/a")])])
+    assert lookup(client, h, "SYN-M-000001").json()["callable"] is False
+    assert call_list(client, h).json()["count"] == 0
+
+
 def test_merge_rules(client):
     h = login(client)
     load(client, h, base_pages())
@@ -92,9 +157,20 @@ def test_merge_rules(client):
     assert other_william["golden_id"] != bill["golden_id"] and jane["golden_id"] != john["golden_id"]
     status = client.get("/v1/status", headers=h).json()
     assert status["counts"]["golden_records"] == 9 and status["counts"]["merged_clusters"] == 1
+    assert status["counts"]["review_candidates"] == 2 and status["counts"]["split_candidates"] == 0
     pairs = {tuple(p) for p in status["review_pairs"]}
     assert tuple(sorted([bill["golden_id"], other_william["golden_id"]])) in pairs
     assert tuple(sorted([jane["golden_id"], john["golden_id"]])) in pairs
+
+
+def test_changed_identity_inside_a_merge_goes_to_review(client):
+    h = login(client)
+    load(client, h, base_pages())
+    moved = member("SYN-M-000001", "Bill", "Otherperson", by=1981, phone="(555) 201-0555")
+    load(client, h, [page([moved], snapshot="2026-12-15", n=3)])
+    status = client.get("/v1/status", headers=h).json()
+    assert status["counts"]["split_candidates"] == 1  # never silently re-merged or left unflagged
+    assert status["split_candidates"] == [lookup(client, h, "SYN-M-000002").json()["golden_id"]]
 
 
 def test_opted_out_deceased_and_unknown_consent_never_listed(client):
@@ -118,13 +194,16 @@ def test_call_list_ranking_and_care_manager_matching(client):
     assert scores == sorted(scores, reverse=True)
     assert call_list(client, h, cm="  alpha a. ").status_code == 200
     assert call_list(client, h, cm="Nobody N.").status_code == 404
+    load(client, h, [page([member("SYN-M-000020", "Eva", "Umlaut", phone="(555) 201-0020", cm="Engström K.")], n=3)])
+    assert call_list(client, h, cm="ENGSTROM  k.").json()["count"] == 1
+    assert client.get("/v1/status", headers=h).json()["care_managers"]["Engström K."] == 1
 
 
 def test_claims_close_gaps_after_snapshot_only(client):
     h = login(client)
     load(client, h, base_pages())
     claims = {"data": [
-        {"member_id": "SYN-M-000002", "code": "GSD", "service_date": "2026-12-10", "received_date": "2026-12-12"},
+        {"member_id": "SYN-M-000002", "code": "GSD", "service_date": "2026-12-10", "received_date": "Dec 12 2026"},
         {"member_id": "SYN-M-000009", "code": "EED", "service_date": SNAP, "received_date": "2026-12-12"},
         {"member_id": "SYN-M-000009", "code": "A1C-LAB", "service_date": "2026-12-11", "note": "informational"},
         {"member_id": "SYN-M-000077", "code": "BCS-E", "service_date": "2026-12-11"},  # orphan for now
@@ -157,15 +236,20 @@ def test_tenants_cannot_see_each_other(client):
 
 def test_auth_and_session_expiry(client):
     assert lookup(client, {}, "SYN-M-000001").status_code == 401
-    assert client.post("/v1/session", headers=basic("tenant-a", "wrong")).status_code == 401
+    assert client.post("/v1/session", json={"tenant": "tenant-a", "key": "wrong"}).status_code == 401
+    # admin (Basic) credentials a browser may have cached cannot mint an API session
+    assert client.post("/v1/session", headers=basic("tenant-a", "key-a")).status_code == 422
+    odd_sig = {"Authorization": "Bearer dGVuYW50LWF8OTk5OTk5OTk5OQ==.\u00e9".encode("latin-1")}
+    assert lookup(client, odd_sig, "x-1").status_code == 401  # non-ASCII signature: 401, not 500
     token = login(client)["Authorization"].split(" ")[1]
     payload, sig = token.split(".")
     forged = {"Authorization": "Bearer " + payload + "." + "0" * len(sig)}
     assert lookup(client, forged, "SYN-M-000001").status_code == 401
     import base64, hashlib, hmac
+    from app import config
     expired_payload = "tenant-a|1000"
     expired = base64.urlsafe_b64encode(expired_payload.encode()).decode() + "." + hmac.new(
-        b"test-secret", expired_payload.encode(), hashlib.sha256).hexdigest()
+        config.APP_SECRET, expired_payload.encode(), hashlib.sha256).hexdigest()
     assert lookup(client, {"Authorization": "Bearer " + expired}, "SYN-M-000001").status_code == 401
 
 
@@ -192,6 +276,7 @@ def test_logs_and_errors_carry_no_phi(client, monkeypatch):
     load(client, h, base_pages())
     lookup(client, h, "SYN-M-000001")
     client.post("/v1/members/search", json={"last_name": "Testperson"}, headers=h)
+    assert client.get("/v1/members/SYN-M-000001", headers=h).status_code == 404  # REST-style guess: not logged
     bad = client.post("/v1/members/lookup", json={"id": {"name": "Testperson"}}, headers=h)
     assert bad.status_code == 422 and "Testperson" not in bad.text
 
@@ -208,7 +293,22 @@ def test_logs_and_errors_carry_no_phi(client, monkeypatch):
         assert secret not in out, secret
 
 
+def test_failed_ingest_is_visible_in_status(client, monkeypatch):
+    h = login(client)
+
+    def broken(*_):
+        raise RuntimeError("simulated failure")
+    monkeypatch.setattr(ingest, "recompute", broken)
+    assert client.post("/v1/ingest/members", json=base_pages()[0], headers=h).status_code == 500
+    monkeypatch.undo()
+    status = client.get("/v1/status", headers=h).json()
+    assert status["recent_runs"][0]["status"] == "failed" and status["counts"]["golden_records"] == 0
+
+
 def test_health_and_admin(client):
+    assert client.get("/", follow_redirects=False).headers["location"] == "/docs"
+    schemes = client.get("/openapi.json").json()["components"]["securitySchemes"]
+    assert {"HTTPBearer", "HTTPBasic"} <= set(schemes)
     assert client.get("/healthz").json() == {"status": "ok"}
     assert client.get("/readyz").status_code == 200
     assert client.get("/admin").status_code == 401

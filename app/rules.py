@@ -97,6 +97,9 @@ def clean_member(row):
     gaps = row.get("open_gaps") or []
     if not isinstance(gaps, list):
         raise Reject("bad_open_gaps")
+    for field in ("preferred_language", "care_manager", "risk_level", "last_contact_outcome"):
+        if row.get(field) is not None and not isinstance(row.get(field), str):
+            raise Reject("bad_" + field)  # quarantine the row instead of failing the whole page
     prefs = row.get("contact_prefs") if isinstance(row.get("contact_prefs"), dict) else {}
     dnc, consent_unknown, deceased = safety_signals(row)
     rec = {
@@ -110,7 +113,7 @@ def clean_member(row):
         "open_gaps": sorted({g.strip().upper() for g in gaps if isinstance(g, str) and g.strip()}),
         "last_contact_at": parse_ts(row.get("last_contact_at")),
         "last_contact_outcome": row.get("last_contact_outcome") or None,
-        "phone_ok": prefs.get("phone", True) is not False,
+        "phone_ok": prefs.get("phone", True) is True,  # "false", "N", 0 or null never mean consent
         "dnc": dnc, "consent_unknown": consent_unknown, "deceased_date": deceased,
     }
     rec["match_key"] = match_key(rec)
@@ -152,6 +155,8 @@ def merge_versions(old, new):
     keep["dnc"] = old["dnc"] or new["dnc"]
     keep["consent_unknown"] = old["consent_unknown"] or new["consent_unknown"]
     keep["deceased_date"] = old["deceased_date"] or new["deceased_date"]
+    if old["event_time"] == new["event_time"]:  # same snapshot disagrees: the stricter consent wins
+        keep["phone_ok"] = old["phone_ok"] and new["phone_ok"]
     return keep
 
 
@@ -177,4 +182,7 @@ def score(open_gaps, risk_level):
 
 
 def cm_key(name):
-    return unicodedata.normalize("NFC", name or "").strip().casefold()
+    """'Engström K.', ' engstrom k. ' and 'ENGSTRÖM  K.' are the same care manager."""
+    text = unicodedata.normalize("NFKD", name or "")
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    return " ".join(text.casefold().split())

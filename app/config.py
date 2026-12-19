@@ -4,8 +4,10 @@ import os
 DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql://postgres@127.0.0.1:55432/granite_test")
 # "tenant:key,tenant2:key2" — injected from a secret, never committed.
 TENANT_KEYS = dict(p.split(":", 1) for p in os.environ.get("TENANT_KEYS", "").split(",") if ":" in p)
-# Signs session tokens and keys golden IDs (HMAC). Must be a real secret in production.
-APP_SECRET = os.environ.get("APP_SECRET", "dev-only-secret").encode()
+# Signs session tokens and keys golden IDs (HMAC). Required: no default, so it can never be a known value.
+APP_SECRET = os.environ.get("APP_SECRET", "").encode()
+if len(APP_SECRET) < 16:
+    raise RuntimeError("APP_SECRET must be set to a random value of at least 16 characters")
 SESSION_MINUTES = int(os.environ.get("SESSION_MINUTES", "15"))  # Nadia: sessions time out
 
 SUPPRESS_DAYS = int(os.environ.get("SUPPRESS_DAYS", "7"))  # skip members contacted this recently

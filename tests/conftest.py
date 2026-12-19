@@ -4,7 +4,7 @@ import os
 
 os.environ["DATABASE_URL"] = os.environ.get("TEST_DATABASE_URL", "postgresql://postgres@127.0.0.1:55432/granite_test")
 os.environ["TENANT_KEYS"] = "tenant-a:key-a,tenant-b:key-b"
-os.environ["APP_SECRET"] = "test-secret"
+os.environ["APP_SECRET"] = "test-secret-not-for-production-0123456789"
 
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
@@ -32,13 +32,13 @@ def page(rows, snapshot=SNAP, n=1):
 def base_pages():
     p1 = page([
         member("SYN-M-000001", "Bill", "Testperson", phone="(555) 201-0001", cm="Alpha A.", gaps=("GSD", "EED")),
-        member("SYN-M-000002", "William", "Testperson", phone="+1 555-201-0001", cm="Beta B.", gaps=("EED",)),
         member("SYN-M-000003", "William", "Testperson", phone="(555) 201-0099", cm="Alpha A."),
         member("SYN-M-000004", "Jane", "Sharedphone", by=1970, phone="(555) 201-0004", gaps=("BCS-E",)),
         member("SYN-M-000005", "John", "Sharedphone", by=1970, phone="(555) 201-0004", gaps=("EED",), risk="Low"),
         {"member_id": "SYN-M-000666", "first_name": "", "last_name": "Broken"},  # rejected: no first name
     ], n=1)
     p2 = page([
+        member("SYN-M-000002", "William", "Testperson", phone="+1 555-201-0001", cm="Beta B.", gaps=("EED",)),
         member("SYN-M-000006", "Olive", "Optedout", phone="(555) 201-0006", dnc=True),
         member("SYN-M-000007", "Dora", "Deceased", phone="(555) 201-0007", deceased="2026-11-07"),
         member("SYN-M-000008", "Nora", "Noconsent", phone="(555) 201-0008", prefs={}),
@@ -67,7 +67,7 @@ def basic(tenant, key):
 
 
 def login(client, tenant="tenant-a"):
-    r = client.post("/v1/session", headers=basic(tenant, "key-" + tenant[-1]))
+    r = client.post("/v1/session", json={"tenant": tenant, "key": "key-" + tenant[-1]})
     assert r.status_code == 200
     return {"Authorization": "Bearer " + r.json()["token"]}
 
