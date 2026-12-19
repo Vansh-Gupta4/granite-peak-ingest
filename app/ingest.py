@@ -1,6 +1,7 @@
 """Ingest pages and claims; recompute only the golden records a write touched."""
 import hashlib
 import json
+from datetime import datetime, timezone
 
 from sqlalchemy import text
 
@@ -10,7 +11,10 @@ from .db import engine, lock_tenant
 MEMBER_COLS = ("event_time", "content_hash", "first_name", "last_name", "first_canon", "last_norm",
                "birth_year", "phone10", "language", "care_manager", "risk_level", "open_gaps",
                "last_contact_at", "last_contact_outcome", "phone_ok", "dnc", "consent_unknown",
-               "deceased_date", "match_key")
+               "deceased_date", "match_key", "schema_version", "phone_area_assumed")
+# Fields compared when a v2 record meets the v1 record it replaces (mismatch report).
+COMPARED = ("first_canon", "last_norm", "birth_year", "phone10", "care_manager", "risk_level", "open_gaps",
+            "dnc", "deceased_date", "last_contact_at")
 GOLDEN_COLS = ("member_ids", "survivor_member_id", "survivor_rule", "first_name", "last_name",
                "birth_year", "phone10", "language", "care_manager", "cm_key", "risk_level",
                "open_gaps", "closed_gaps", "gap_snapshot", "last_contact_at", "last_contact_outcome",
@@ -82,34 +86,51 @@ def _run(tenant, kind, source, body, work):
                 conn.execute(text(
                     "INSERT INTO ingest_runs (tenant, kind, source, body_hash, replay, status, rows_in) "
                     "VALUES (:t, :k, :s, :h, false, 'failed', :n)"),
-                    {"t": tenant, "k": kind, "s": source, "h": _hash(body), "n": len(body["data"])})
+                    {"t": tenant, "k": kind, "s": source, "h": _hash(body),
+                     "n": len(body.get("data") or body.get("records") or [])})
         except Exception:  # noqa: BLE001 - the original error matters more
             pass
         raise
 
 
 def ingest_members(tenant, body, source="veridian"):
+    """v1 pages: {snapshot_date, data}; event time = snapshot date. v2 pages: {schema_version: 2, records};
+    event time = each record's record_updated_at. Both land in the same source rows, so golden IDs don't move."""
     body = _no_nul(body)
-    if not isinstance(body, dict) or not isinstance(body.get("data"), list):
-        raise BadPage("body must be an export page with a data list")
-    try:
-        snapshot = rules.parse_date(body.get("snapshot_date"))
-    except ValueError:
-        snapshot = None
-    if snapshot is None:
-        raise BadPage("snapshot_date missing or unparseable")
+    if not isinstance(body, dict):
+        raise BadPage("body must be an export page")
+    version = body.get("schema_version", 1)
+    if version not in config.ACCEPTED_SCHEMAS:
+        raise BadPage(f"schema_version {version!r} is not accepted (ACCEPTED_SCHEMA_VERSIONS)")
+    if version == 2:
+        if not isinstance(body.get("records"), list):
+            raise BadPage("a v2 page needs a records list")
+        rows, snapshot = [rules.from_v2(r) for r in body["records"]], None
+    else:
+        if not isinstance(body.get("data"), list):
+            raise BadPage("body must be an export page with a data list")
+        try:
+            day = rules.parse_date(body.get("snapshot_date"))
+        except ValueError:
+            day = None
+        if day is None:
+            raise BadPage("snapshot_date missing or unparseable")
+        rows, snapshot = body["data"], datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
     page = body.get("page") if isinstance(body.get("page"), int) else None
     return _run(tenant, "members", source, body,
-                lambda conn: _ingest_members(conn, tenant, body, source, snapshot, page))
+                lambda conn: _ingest_members(conn, tenant, body, rows, version, source, snapshot, page))
 
 
-def _ingest_members(conn, tenant, body, source, snapshot, page):
+def _ingest_members(conn, tenant, body, rows, version, source, snapshot, page):
     counts = {"inserted": 0, "updated": 0, "unchanged": 0, "rejected": 0}
-    run_id = _start_run(conn, tenant, "members", source, body, snapshot, page, len(body["data"]))
-    incoming, holds = {}, {}
-    for row in body["data"]:
+    run_id = _start_run(conn, tenant, "members", source, body, snapshot and snapshot.date(), page, len(rows))
+    incoming, holds, raw = {}, {}, {}
+    for row in rows:
         try:
             rec = rules.clean_member(row)
+            rec["event_time"] = snapshot or rules.parse_ts(row.get("record_updated_at"))
+            if rec["event_time"] is None:
+                raise rules.Reject("missing_record_updated_at")
         except rules.Reject as why:
             counts["rejected"] += 1
             mid = row.get("member_id") if isinstance(row, dict) else None
@@ -120,7 +141,9 @@ def _ingest_members(conn, tenant, body, source, snapshot, page):
                 old_dnc, old_dec = holds.get(mid, (False, None))
                 holds[mid] = (old_dnc or held[0], old_dec or held[1])
             continue
-        rec["event_time"] = snapshot
+        rec["schema_version"] = version  # set after the content hash, so v1 hashes are unchanged
+        rec["phone_area_assumed"] = bool(row.get("phone_area_assumed"))  # Simone: flag the assumed 804
+        raw[rec["member_id"]] = row
         prev = incoming.get(rec["member_id"])
         incoming[rec["member_id"]] = rules.merge_versions(prev, rec) if prev else rec
     touched = set()
@@ -135,6 +158,20 @@ def _ingest_members(conn, tenant, body, source, snapshot, page):
             counts["inserted"] += 1
             touched.add(new["golden_id"])
             continue
+        if old["schema_version"] != new["schema_version"]:  # v1/v2 overlap: report what disagrees
+            fields = [c for c in COMPARED if old[c] != new[c]]
+            if fields:
+                conn.execute(text("INSERT INTO version_mismatches (tenant, member_id, fields) VALUES (:t, :m, :f) "
+                                  "ON CONFLICT DO NOTHING"), {"t": tenant, "m": mid, "f": fields})
+            if (old["last_norm"], old["birth_year"]) != (new["last_norm"], new["birth_year"]):
+                # Same key, different person across versions: hold it, never move it onto this golden record.
+                # Its opt-out or death still applies (most restrictive consent).
+                held = rules.held_signals(raw[mid])
+                _reject(conn, tenant, "members", run_id, raw[mid], "identity_conflict_across_versions", mid, held)
+                counts["rejected"] += 1
+                old_dnc, old_dec = holds.get(mid, (False, None))
+                holds[mid] = (old_dnc or held[0], old_dec or held[1])
+                continue
         merged = rules.merge_versions(old, new)
         if any(merged[c] != old[c] for c in MEMBER_COLS):
             merged["golden_id"] = old["golden_id"]  # golden IDs are sticky
@@ -286,10 +323,11 @@ def recompute(conn, tenant, golden_ids):
 def build_golden(members, claims, outcomes):
     survivor, rule = rules.pick_survivor(members)
     latest = max(m["event_time"] for m in members)
-    gaps = set().union(*(m["open_gaps"] for m in members if m["event_time"] == latest))
+    gaps = set().union(*(m["open_gaps"] for m in members))  # each row is already that source's newest version
+    baseline = rules.parse_date(config.GAP_BASELINE)
     closed = {config.CLAIM_CODE_TO_MEASURE[c["code"]] for c in claims
               if config.CLAIM_CODE_TO_MEASURE.get(c["code"]) in gaps
-              and c["service_date"] > latest and c["service_date"].year == config.MEASURE_YEAR}
+              and c["service_date"] > baseline and c["service_date"].year == config.MEASURE_YEAR}
     open_gaps = sorted(gaps - closed)
     contact = max(members, key=lambda m: (m["last_contact_at"] or rules.EPOCH, m["member_id"]))
     last_at, last_outcome = contact["last_contact_at"], contact["last_contact_outcome"]
@@ -304,7 +342,7 @@ def build_golden(members, claims, outcomes):
         "birth_year": survivor["birth_year"], "phone10": survivor["phone10"],
         "language": survivor["language"], "care_manager": survivor["care_manager"],
         "cm_key": rules.cm_key(survivor["care_manager"]), "risk_level": survivor["risk_level"],
-        "open_gaps": open_gaps, "closed_gaps": sorted(closed), "gap_snapshot": latest,
+        "open_gaps": open_gaps, "closed_gaps": sorted(closed), "gap_snapshot": latest.date(),
         "last_contact_at": last_at, "last_contact_outcome": last_outcome,
         "dnc": any(m["dnc"] for m in members) or "opted_out" in kinds,
         "deceased": any(m["deceased_date"] for m in members) or "deceased" in kinds,

@@ -357,3 +357,67 @@ def test_health_and_admin(client):
     page_html = client.get("/admin", headers=basic("tenant-a", "key-a")).text
     assert "golden_records" in page_html and "Testperson" not in page_html
     assert "granite_golden_records 9" in client.get("/metrics", headers=basic("tenant-a", "key-a")).text
+
+
+def v2(mid, given, family, phone="555-0101", status="granted", updated="2026-12-14T10:00:00Z", gaps=(("GSD", "open"),),
+       tier=3, contact_at=None, outcome=None, cm="Alpha A.", by=1950):
+    return {"member_key": mid, "name": {"given": given, "family": family}, "birth_year": by,
+            "contact": {"phone": phone, "language": "en"}, "assigned_cm": cm, "risk_tier": tier,
+            "care_gaps": [{"measure": m, "status": s} for m, s in gaps],
+            "last_contact": {"at": contact_at, "outcome": outcome}, "consent": {"outreach": {"status": status}},
+            "date_of_death": None, "record_updated_at": updated, "schema_version": 2}
+
+
+def v2_page(records):
+    return {"schema_version": 2, "page": 1, "next_page": None, "records": records}
+
+
+def test_v2_lands_on_the_same_golden_records(client):
+    h = login(client)
+    load(client, h, [page([member("SYN-M-000001", "Ann", "Lee", phone="(804) 555-0101", last_contact="2026-11-01T10:00:00Z"),
+                           member("SYN-M-000002", "Bob", "Ray", phone="(804) 555-0102")])])
+    before = {m: lookup(client, h, m).json()["golden_id"] for m in ("SYN-M-000001", "SYN-M-000002")}
+    # v2: same people, 7-digit phones, consent moved; Ann revoked, Bob's consent status missing
+    r = client.post("/v1/ingest/members", headers=h, json=v2_page([
+        v2("SYN-M-000001", "Ann", "Lee", status="revoked", contact_at="2026-10-01T10:00:00Z", outcome="left_voicemail"),
+        v2("SYN-M-000002", "Bob", "Ray", phone="555-0102", status=None, gaps=(("GSD", "open"), ("EED", "closed")))]))
+    assert r.status_code == 200 and r.json()["updated"] == 2
+    ann, bob = lookup(client, h, "SYN-M-000001").json(), lookup(client, h, "SYN-M-000002").json()
+    assert {"SYN-M-000001": ann["golden_id"], "SYN-M-000002": bob["golden_id"]} == before  # no re-keying, no split
+    assert ann["do_not_contact"] is True and ann["callable"] is False
+    assert bob["callable"] is False  # unknown v2 consent fails closed
+    assert ann["last_contact_at"].startswith("2026-11-01")  # an older v2 contact doesn't rewind history
+    status = client.get("/v1/status", headers=h).json()
+    assert status["counts"]["split_candidates"] == 0 and status["counts"]["v2_source_records"] == 2
+    assert status["v1_v2_mismatches_by_field"]["dnc"] == 2  # Ann revoked, Bob unknown (fails closed)
+    # replaying v2 is a no-op; a late v1 resend of an older snapshot changes nothing
+    again = client.post("/v1/ingest/members", headers=h, json=v2_page([
+        v2("SYN-M-000001", "Ann", "Lee", status="revoked", contact_at="2026-10-01T10:00:00Z", outcome="left_voicemail")]))
+    assert again.json()["updated"] == 0 and again.json()["inserted"] == 0
+    load(client, h, [page([member("SYN-M-000001", "Ann", "Lee", phone="(804) 555-0101")])])
+    assert lookup(client, h, "SYN-M-000001").json()["do_not_contact"] is True
+
+
+def test_v2_switch_and_bad_v2_rows(client, monkeypatch):
+    h = login(client)
+    r = client.post("/v1/ingest/members", headers=h, json=v2_page([
+        v2("SYN-M-000003", "Cy", "Moe", updated=None), v2("SYN-M-000004", "Di", "Fox", tier="high")]))
+    assert r.json()["inserted"] == 1 and r.json()["rejected"] == 1  # no event time -> dead letter
+    monkeypatch.setattr(ingest.config, "ACCEPTED_SCHEMAS", {1})  # rollback: refuse v2, keep v1
+    assert client.post("/v1/ingest/members", headers=h, json=v2_page([v2("SYN-M-000005", "Ed", "Po")])).status_code == 400
+    assert client.post("/v1/ingest/members", headers=h, json=page([member("SYN-M-000006", "Fay", "Wu")])).status_code == 200
+
+
+def test_v2_key_reused_for_another_person_is_held(client):
+    h = login(client)
+    load(client, h, [page([member("SYN-M-000007", "Gus", "Lin", by=1972, phone="(804) 555-0107")])])
+    golden = lookup(client, h, "SYN-M-000007").json()
+    r = client.post("/v1/ingest/members", headers=h, json=v2_page([
+        v2("SYN-M-000007", "Rosa", "Delgado", by=1951, phone="555-0141", status="revoked")]))
+    assert r.json()["rejected"] == 1 and r.json()["updated"] == 0
+    after = lookup(client, h, "SYN-M-000007").json()
+    assert after["golden_id"] == golden["golden_id"] and after["last_name"] == golden["last_name"] == "Lin"  # identity untouched
+    assert after["do_not_contact"] is True  # either version saying do-not-contact wins
+    s = client.get("/v1/status", headers=h).json()
+    assert s["rejects_by_reason"] == {"members:identity_conflict_across_versions": 1}
+    assert s["v1_v2_mismatches_by_field"]["last_norm"] == 1

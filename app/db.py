@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS ingest_runs (
 CREATE INDEX IF NOT EXISTS ingest_runs_by_tenant ON ingest_runs (tenant, run_id DESC);
 CREATE TABLE IF NOT EXISTS source_members (
   tenant text NOT NULL, source text NOT NULL, member_id text NOT NULL,
-  event_time date NOT NULL, content_hash text NOT NULL,
+  event_time timestamptz NOT NULL, content_hash text NOT NULL,
   first_name text NOT NULL, last_name text NOT NULL, first_canon text NOT NULL,
   last_norm text NOT NULL, birth_year int NOT NULL, phone10 text, language text,
   care_manager text, risk_level text, open_gaps text[] NOT NULL,
@@ -57,6 +57,17 @@ CREATE TABLE IF NOT EXISTS rejects (
   tenant text NOT NULL, row_hash text NOT NULL, kind text NOT NULL, reason text NOT NULL,
   first_run bigint NOT NULL, last_run bigint NOT NULL, row_data jsonb NOT NULL,
   PRIMARY KEY (tenant, row_hash));
+DO $$ BEGIN
+  IF (SELECT data_type FROM information_schema.columns
+      WHERE table_name = 'source_members' AND column_name = 'event_time') = 'date' THEN
+    ALTER TABLE source_members ALTER COLUMN event_time TYPE timestamptz USING (event_time::timestamp AT TIME ZONE 'UTC');
+  END IF;
+END $$;
+ALTER TABLE source_members ADD COLUMN IF NOT EXISTS schema_version smallint NOT NULL DEFAULT 1;
+ALTER TABLE source_members ADD COLUMN IF NOT EXISTS phone_area_assumed boolean NOT NULL DEFAULT false;
+CREATE TABLE IF NOT EXISTS version_mismatches (
+  tenant text NOT NULL, member_id text NOT NULL, fields text[] NOT NULL, first_seen timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant, member_id, fields));
 ALTER TABLE rejects ADD COLUMN IF NOT EXISTS member_id text;
 ALTER TABLE rejects ADD COLUMN IF NOT EXISTS held_dnc boolean NOT NULL DEFAULT false;
 ALTER TABLE rejects ADD COLUMN IF NOT EXISTS held_deceased text;
@@ -64,7 +75,8 @@ DROP INDEX IF EXISTS rejects_member;
 CREATE INDEX IF NOT EXISTS rejects_by_member ON rejects (tenant, member_id);
 """
 
-TABLES = ("raw_pages", "ingest_runs", "source_members", "golden_members", "claims", "outcomes", "rejects")
+TABLES = ("raw_pages", "ingest_runs", "source_members", "golden_members", "claims", "outcomes", "rejects",
+          "version_mismatches")
 
 
 def init_schema():

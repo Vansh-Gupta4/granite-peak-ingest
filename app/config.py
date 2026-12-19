@@ -13,6 +13,12 @@ SESSION_MINUTES = int(os.environ.get("SESSION_MINUTES", "15"))  # Nadia: session
 SUPPRESS_DAYS = int(os.environ.get("SUPPRESS_DAYS", "7"))  # skip members contacted this recently
 RAW_RETENTION_DAYS = int(os.environ.get("RAW_RETENTION_DAYS", "90"))  # raw payloads, Nadia to confirm
 ORPHAN_DAYS = 14
+# Schema versions accepted from Veridian. Rollback switch: set ACCEPTED_SCHEMA_VERSIONS=1 to refuse v2 pages.
+ACCEPTED_SCHEMAS = {int(v) for v in os.environ.get("ACCEPTED_SCHEMA_VERSIONS", "1,2").split(",") if v.strip()}
+DEFAULT_AREA_CODE = os.environ.get("DEFAULT_AREA_CODE", "804")  # v2 phones are 7 digits; every v1 phone is (804)
+RISK_TIERS = {1: "Low", 2: "Moderate", 3: "High"}  # v2 has no "Very High": quality lead to confirm
+OUTCOME_ALIASES = {"left_voicemail": "voicemail"}
+GAP_BASELINE = os.environ.get("GAP_BASELINE", "2026-12-09")  # Simone: claims after the 12-09 list close gaps
 MAX_BODY_BYTES = 2_000_000  # a vendor page is ~25 KB; refuse anything far larger before parsing it  # claims for unknown members are reported after this many days
 MEASURE_YEAR = 2026
 

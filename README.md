@@ -85,6 +85,24 @@ no open gaps, and anyone contacted within 7 days of `as_of`. Score = gap weights
 + risk (Very High 3, High 2, Moderate 1). Order: score, never-contacted first, oldest contact, golden ID. Flags:
 `verify_phone` (last outcome wrong number) and `shared_phone_with_suppressed`.
 
+## Schema v2 cutover (Veridian v2, v1 off 2026-12-16 06:00 ET)
+
+`POST /v1/ingest/members` takes both versions. A page with `schema_version: 2` and a `records` list is mapped field by field
+onto the v1 shape (`rules.from_v2`), so one validator, one merge rule and the same source rows serve both versions, and
+golden IDs never move.
+
+- **Event time:** v1 rows take the page snapshot (2026-12-09, midnight UTC); v2 rows take their own `record_updated_at`.
+  Newest event wins across versions, whatever arrives last.
+- **Consent:** `consent.outreach.status` granted = may call, revoked = do not contact, anything else = unknown (not called).
+  If either version says do-not-contact, the member is do-not-contact. Contact history never goes backwards.
+- **Phones:** v2 phones have no area code; 804 is assumed (Simone) and each such record is flagged
+  (`v2_phone_area_code_assumed` in `/v1/status`). **Risk tier:** 1 Low, 2 Moderate, 3 High (no Very High in v2; quality lead to confirm).
+- **Same key, different person:** in the sample, 3 of 4 v2 keys belong to a different name and birth year in v1. Such a row
+  is held as a reject (`identity_conflict_across_versions`), never merged into that golden record; its opt-out still applies.
+- **Mismatch report:** `/v1/status` and `/admin` count, per field, the members whose v1 and v2 values disagree.
+- **Rollback:** set `ACCEPTED_SCHEMA_VERSIONS=1` (v2 pages get 400, v1 keeps working), or redeploy the previous commit.
+  The schema change only adds columns and widens `event_time` from date to timestamp, so the previous code still runs on it.
+
 ## Assumptions (and who confirms)
 
 | Assumption | Confirms |
@@ -128,7 +146,7 @@ and an admin credential a browser could reuse to mint API sessions.
 
 ## Tests
 
-24 tests in `tests/test_service.py`, against real Postgres (also in CI, `.github/workflows/ci.yml`), on a synthetic fixture:
+27 tests in `tests/test_service.py`, against real Postgres (also in CI, `.github/workflows/ci.yml`), on a synthetic fixture:
 replay changes nothing (counts, rejects, golden table) · reverse page and row order give the same golden table · concurrent
 replays are safe · older snapshots never overwrite newer · opt-out and death win at equal time in any order · rejected rows still
 opt members out, in any order · bad types, NUL bytes and odd digits are quarantined · phone consent fails closed ·

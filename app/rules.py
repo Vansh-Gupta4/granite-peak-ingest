@@ -30,6 +30,8 @@ def canon_first(value):
 def phone10(value):
     """US numbers in any format -> 10 digits; anything else -> None (never a match key)."""
     digits = re.sub(r"\D", "", value) if isinstance(value, str) else ""
+    if len(digits) == 7 and config.DEFAULT_AREA_CODE:  # v2 drops the area code
+        digits = config.DEFAULT_AREA_CODE + digits
     if len(digits) == 11 and digits.startswith("1"):
         digits = digits[1:]
     return digits if len(digits) == 10 else None
@@ -75,6 +77,36 @@ def safety_signals(row):
     dec = dec.strip() if isinstance(dec, str) else dec
     deceased = None if dec in (None, "") else str(dec)
     return dnc, consent_unknown, deceased
+
+
+def from_v2(rec):
+    """Map a Veridian v2 record onto the v1 shape, so one validator and one set of rules serve both."""
+    if not isinstance(rec, dict):
+        return rec
+    sub = lambda key: rec.get(key) if isinstance(rec.get(key), dict) else {}  # noqa: E731
+    name, contact, last = sub("name"), sub("contact"), sub("last_contact")
+    outreach = sub("consent").get("outreach")
+    status = outreach.get("status") if isinstance(outreach, dict) else None
+    gaps = rec.get("care_gaps")
+    tier = rec.get("risk_tier")
+    outcome = last.get("outcome")
+    return {
+        "member_id": rec.get("member_key"),
+        "first_name": name.get("given"), "last_name": name.get("family"),
+        "birth_year": rec.get("birth_year"), "phone": contact.get("phone"),
+        "preferred_language": contact.get("language"), "care_manager": rec.get("assigned_cm"),
+        "risk_level": config.RISK_TIERS.get(tier) if type(tier) is int else None,
+        "open_gaps": [g.get("measure") for g in gaps if isinstance(g, dict) and g.get("status") == "open"]
+        if isinstance(gaps, list) else gaps,
+        "last_contact_at": last.get("at"),
+        "last_contact_outcome": config.OUTCOME_ALIASES.get(outcome, outcome),
+        # granted -> may contact; revoked -> opted out; anything else -> unknown, which fails closed
+        "contact_prefs": {"phone": status == "granted", "do_not_contact": {"granted": False, "revoked": True}.get(status)},
+        "deceased_date": rec.get("date_of_death"),
+        "record_updated_at": rec.get("record_updated_at"),
+        "phone_area_assumed": isinstance(contact.get("phone"), str)
+        and len(re.sub(r"\D", "", contact["phone"])) == 7,
+    }
 
 
 def held_signals(row):
@@ -162,6 +194,8 @@ def merge_versions(old, new):
     keep["dnc"] = old["dnc"] or new["dnc"]
     keep["consent_unknown"] = old["consent_unknown"] or new["consent_unknown"]
     keep["deceased_date"] = old["deceased_date"] or new["deceased_date"]
+    contact = max((keep, old, new), key=lambda r: r["last_contact_at"] or EPOCH)  # contacts never un-happen
+    keep["last_contact_at"], keep["last_contact_outcome"] = contact["last_contact_at"], contact["last_contact_outcome"]
     if old["event_time"] == new["event_time"]:  # same snapshot disagrees: the stricter consent wins
         keep["phone_ok"] = old["phone_ok"] and new["phone_ok"]
     return keep

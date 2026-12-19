@@ -319,7 +319,13 @@ def status_for(tenant):
                                        "AND s.member_id=c.member_id)"),
             "rejects": q("SELECT count(*) FROM rejects WHERE tenant=:t"),
             "raw_pages": q("SELECT count(*) FROM raw_pages WHERE tenant=:t"),
+            "v2_source_records": q("SELECT count(*) FROM source_members WHERE tenant=:t AND schema_version = 2"),
+            "v2_phone_area_code_assumed": q("SELECT count(*) FROM source_members WHERE tenant=:t AND phone_area_assumed"),
+            "v1_v2_mismatched_members": q("SELECT count(DISTINCT member_id) FROM version_mismatches WHERE tenant=:t"),
         }
+        mismatches = dict(conn.execute(text(  # v1/v2 mismatch report: which fields disagree, counts only
+            "SELECT f, count(DISTINCT member_id) FROM version_mismatches, unnest(fields) f WHERE tenant=:t "
+            "GROUP BY f ORDER BY f"), p).all())
         reasons = dict(conn.execute(text(
             "SELECT kind || ':' || reason, count(*) FROM rejects WHERE tenant=:t GROUP BY 1 ORDER BY 1"), p).all())
         pairs = ("SELECT DISTINCT a.golden_id AS g1, b.golden_id AS g2 FROM source_members a JOIN source_members b "
@@ -341,6 +347,7 @@ def status_for(tenant):
             "unchanged, rejected, started_at FROM ingest_runs WHERE tenant=:t ORDER BY run_id DESC LIMIT 20"),
             p).mappings()]
     return {"tenant": tenant, "counts": counts, "rejects_by_reason": reasons, "care_managers": managers,
+            "v1_v2_mismatches_by_field": mismatches,
             "review_pairs": review, "split_candidates": splits, "recent_runs": runs}
 
 
@@ -356,6 +363,8 @@ def admin(tenant: str = Depends(basic_tenant)):
     counts = "".join(f"<tr><td>{esc(k)}</td><td>{esc(v)}</td></tr>" for k, v in s["counts"].items())
     reasons = "".join(f"<tr><td>{esc(k)}</td><td>{esc(v)}</td></tr>" for k, v in s["rejects_by_reason"].items())
     managers = "".join(f"<tr><td>{esc(k)}</td><td>{esc(v)}</td></tr>" for k, v in s["care_managers"].items())
+    diffs = "".join(f"<tr><td>{esc(k)}</td><td>{esc(v)}</td></tr>"
+                    for k, v in s["v1_v2_mismatches_by_field"].items())
     cols = ["run_id", "kind", "snapshot_date", "page", "replay", "status", "rows_in", "inserted", "updated",
             "unchanged", "rejected", "started_at"]
     runs = "".join("<tr>" + "".join(f"<td>{esc(r[c])}</td>" for c in cols) + "</tr>" for r in s["recent_runs"])
@@ -365,6 +374,7 @@ td,th{{border:1px solid #ccc;padding:4px 8px;text-align:left}}th{{background:#f3
 <h1>Ingest status: {esc(tenant)}</h1><p>Counts and reason codes only. No member data is shown here.</p>
 <h2>Counts</h2><table>{counts}</table>
 <h2>Care managers (members)</h2><table>{managers}</table>
+<h2>v1/v2 mismatches (members per field)</h2><table>{diffs or '<tr><td>none</td></tr>'}</table>
 <h2>Rejects by reason</h2><table>{reasons or '<tr><td>none</td></tr>'}</table>
 <h2>Recent ingest runs</h2><table><tr>{''.join(f'<th>{c}</th>' for c in cols)}</tr>{runs}</table>"""
 
