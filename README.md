@@ -100,8 +100,9 @@ golden IDs never move.
 - **Same key, different person:** in the sample, 3 of 4 v2 keys belong to a different name and birth year in v1. Such a row
   is held as a reject (`identity_conflict_across_versions`), never merged into that golden record; its opt-out still applies.
 - **Mismatch report:** `/v1/status` and `/admin` count, per field, the members whose v1 and v2 values disagree.
-- **Rollback:** set `ACCEPTED_SCHEMA_VERSIONS=1` (v2 pages get 400, v1 keeps working), or redeploy the previous commit.
-  The schema change only adds columns and widens `event_time` from date to timestamp, so the previous code still runs on it.
+- **Rollback:** set `ACCEPTED_SCHEMA_VERSIONS=1` and restart: v2 pages get 400, v1 keeps working, nothing else changes.
+  To go back to the previous commit, first run `ALTER TABLE source_members ALTER COLUMN event_time TYPE date` (the
+  previous code compares dates); the added columns are ignored by it. v2 rows already stored stay as they are.
 
 ## Assumptions (and who confirms)
 
