@@ -1,13 +1,7 @@
 # Example production manifest (not used by the Render demo).
-apiVersion: v1
-kind: Secret
-metadata: { name: granite-peak-ingest }
-type: Opaque
-stringData:                     # replace via your secret manager; never commit real values
-  DATABASE_URL: postgresql://user:password@postgres:5432/granite
-  APP_SECRET: change-me
-  TENANT_KEYS: granite-peak:change-me
----
+# Secrets are never committed. Create them from your secret manager first, e.g.:
+#   kubectl create secret generic granite-peak-ingest \
+#     --from-literal=DATABASE_URL=... --from-literal=APP_SECRET=... --from-literal=TENANT_KEYS=...
 apiVersion: apps/v1
 kind: Deployment
 metadata: { name: granite-peak-ingest, labels: { app: granite-peak-ingest } }

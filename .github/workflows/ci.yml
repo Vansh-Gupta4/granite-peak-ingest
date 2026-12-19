@@ -6,7 +6,7 @@ jobs:
     services:
       postgres:
         image: postgres:17
-        env: { POSTGRES_PASSWORD: postgres, POSTGRES_DB: granite_test }
+        env: { POSTGRES_HOST_AUTH_METHOD: trust, POSTGRES_DB: granite_test }  # throwaway CI database
         ports: ["5432:5432"]
         options: --health-cmd pg_isready --health-interval 5s --health-retries 10
     steps:
@@ -15,5 +15,5 @@ jobs:
         with: { python-version: "3.12" }
       - run: pip install -r requirements-dev.txt
       - run: pytest -q
-        env: { TEST_DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/granite_test" }
+        env: { TEST_DATABASE_URL: "postgresql://postgres@localhost:5432/granite_test" }
       - run: docker build -t granite-peak-ingest .
