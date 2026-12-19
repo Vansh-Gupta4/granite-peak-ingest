@@ -418,6 +418,9 @@ def test_v2_key_reused_for_another_person_is_held(client):
     after = lookup(client, h, "SYN-M-000007").json()
     assert after["golden_id"] == golden["golden_id"] and after["last_name"] == golden["last_name"] == "Lin"  # identity untouched
     assert after["do_not_contact"] is True  # either version saying do-not-contact wins
+    assert [(x["reason"], x["do_not_contact_applied"]) for x in after["holds"]] == [
+        ("identity_conflict_across_versions", True)]  # visible, so the member doesn't just vanish
     s = client.get("/v1/status", headers=h).json()
     assert s["rejects_by_reason"] == {"members:identity_conflict_across_versions": 1}
     assert s["v1_v2_mismatches_by_field"]["last_norm"] == 1
+    assert s["counts"]["identity_holds_open"] == 1 and s["counts"]["oldest_identity_hold_days"] == 0

@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS version_mismatches (
 ALTER TABLE rejects ADD COLUMN IF NOT EXISTS member_id text;
 ALTER TABLE rejects ADD COLUMN IF NOT EXISTS held_dnc boolean NOT NULL DEFAULT false;
 ALTER TABLE rejects ADD COLUMN IF NOT EXISTS held_deceased text;
+ALTER TABLE rejects ADD COLUMN IF NOT EXISTS first_seen timestamptz NOT NULL DEFAULT now();
 DROP INDEX IF EXISTS rejects_member;
 CREATE INDEX IF NOT EXISTS rejects_by_member ON rejects (tenant, member_id);
 """

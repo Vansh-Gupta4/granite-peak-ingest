@@ -224,7 +224,11 @@ def lookup(req: Lookup, tenant: str = Depends(session_tenant)):
         gid = resolve_golden(conn, tenant, req.id)
         row = conn.execute(text("SELECT * FROM golden_members WHERE tenant=:t AND golden_id=:g"),
                            {"t": tenant, "g": gid}).mappings().one()
-    return golden_view(row)
+        holds = [dict(r) for r in conn.execute(text(  # visible to the care manager: why a member is held
+            "SELECT member_id, reason, first_seen AS since, held_dnc AS do_not_contact_applied FROM rejects "
+            "WHERE tenant=:t AND member_id = ANY(:m) ORDER BY first_seen"),
+            {"t": tenant, "m": row["member_ids"]}).mappings()]
+    return dict(golden_view(row), holds=holds)
 
 
 class Search(BaseModel):
@@ -321,6 +325,10 @@ def status_for(tenant):
             "raw_pages": q("SELECT count(*) FROM raw_pages WHERE tenant=:t"),
             "v2_source_records": q("SELECT count(*) FROM source_members WHERE tenant=:t AND schema_version = 2"),
             "v2_phone_area_code_assumed": q("SELECT count(*) FROM source_members WHERE tenant=:t AND phone_area_assumed"),
+            "identity_holds_open": q("SELECT count(*) FROM rejects WHERE tenant=:t "
+                                     "AND reason = 'identity_conflict_across_versions'"),
+            "oldest_identity_hold_days": q("SELECT coalesce(extract(day FROM now() - min(first_seen))::int, 0) "
+                                           "FROM rejects WHERE tenant=:t AND reason = 'identity_conflict_across_versions'"),
             "v1_v2_mismatched_members": q("SELECT count(DISTINCT member_id) FROM version_mismatches WHERE tenant=:t"),
         }
         mismatches = dict(conn.execute(text(  # v1/v2 mismatch report: which fields disagree, counts only

@@ -98,7 +98,10 @@ golden IDs never move.
 - **Phones:** v2 phones have no area code; 804 is assumed (Simone) and each such record is flagged
   (`v2_phone_area_code_assumed` in `/v1/status`). **Risk tier:** 1 Low, 2 Moderate, 3 High (no Very High in v2; quality lead to confirm).
 - **Same key, different person:** in the sample, 3 of 4 v2 keys belong to a different name and birth year in v1. Such a row
-  is held as a reject (`identity_conflict_across_versions`), never merged into that golden record; its opt-out still applies.
+  is held as a reject (`identity_conflict_across_versions`), never merged into that golden record; its opt-out still applies
+  to the record already under that key (most restrictive). The hold is visible: lookup returns `holds` with the reason and
+  since when, and `/v1/status` shows `identity_holds_open` and `oldest_identity_hold_days`, so someone chases Veridian.
+  Held rows never block a page; the rest of it commits.
 - **Mismatch report:** `/v1/status` and `/admin` count, per field, the members whose v1 and v2 values disagree.
 - **Rollback:** set `ACCEPTED_SCHEMA_VERSIONS=1` and restart: v2 pages get 400, v1 keeps working, nothing else changes.
   To go back to the previous commit, first run `ALTER TABLE source_members ALTER COLUMN event_time TYPE date` (the
